@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 import '../models/movement.dart';
 import '../providers/auth_provider.dart';
 import '../providers/finance_provider.dart';
 import '../services/report_service.dart';
+import '../utils/dashboard_period.dart';
 import '../utils/money.dart';
 import 'finance_modules_screen.dart';
 import 'movement_screen.dart';
@@ -16,39 +19,173 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  DateTime month = DateTime.now();
-  int half = DateTime.now().day <= 15 ? 1 : 2;
+  DateTime anchor = DateTime.now();
+  String periodType = 'month';
+  DateTimeRange? customRange;
+  bool hideBalances = false;
   int selectedTab = 0;
+  Future<Map<String, List<Map<String, Object?>>>>? _dashboardData;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _dashboardData ??= _loadDashboardData(context.read<FinanceProvider>());
+  }
+
+  Future<Map<String, List<Map<String, Object?>>>> _loadDashboardData(
+    FinanceProvider provider,
+  ) async {
+    const types = ['account', 'card', 'goal', 'debt', 'budget', 'recurring'];
+    final results = await Future.wait<List<Map<String, Object?>>>(
+      types.map(provider.db.records),
+    );
+    return Map<String, List<Map<String, Object?>>>.fromIterables(
+      types,
+      results,
+    );
+  }
+
+  DateTimeRange _activeRange() => DashboardPeriod.current(
+        periodType,
+        anchor,
+        customRange: customRange,
+      );
+
+  DateTimeRange _previousRange(DateTimeRange current) =>
+      DashboardPeriod.previous(periodType, current);
+
+  List<Movement> _itemsInRange(
+    List<Movement> movements,
+    DateTimeRange range,
+  ) =>
+      movements
+          .where(
+            (movement) =>
+                !movement.date.isBefore(range.start) &&
+                !movement.date.isAfter(range.end),
+          )
+          .toList()
+        ..sort((left, right) => right.date.compareTo(left.date));
 
   void shift(int delta) => setState(() {
-        month = DateTime(month.year, month.month + delta);
+        if (periodType == 'custom' && customRange != null) {
+          final days = customRange!.duration.inDays + 1;
+          final offset = Duration(days: delta * days);
+          customRange = DateTimeRange(
+            start: customRange!.start.add(offset),
+            end: customRange!.end.add(offset),
+          );
+          anchor = customRange!.start;
+          return;
+        }
+        anchor = DashboardPeriod.shiftAnchor(periodType, anchor, delta);
       });
+
+  String _dateLabel(DateTime date) => '${date.day.toString().padLeft(2, '0')}/'
+      '${date.month.toString().padLeft(2, '0')}/${date.year}';
+
+  String _rangeLabel(DateTimeRange range) =>
+      range.start.year == range.end.year &&
+              range.start.month == range.end.month &&
+              range.start.day == range.end.day
+          ? _dateLabel(range.start)
+          : '${_dateLabel(range.start)} – ${_dateLabel(range.end)}';
+
+  String _moneyLabel(int amount) => hideBalances ? '••••••' : money(amount);
 
   @override
   Widget build(BuildContext context) {
     final provider = context.watch<FinanceProvider>();
     final authProvider = context.watch<AuthProvider>();
-    final items = provider.period(month, half);
+    final range = _activeRange();
+    final items = _itemsInRange(provider.movements, range);
     final income = provider.total(items, true);
     final expense = provider.total(items, false);
+    final previousItems = _itemsInRange(
+      provider.movements,
+      _previousRange(range),
+    );
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('FinanControl'),
+        title: Row(
+          children: [
+            Icon(
+              Icons.trending_up_rounded,
+              color: Theme.of(context).colorScheme.primary,
+            ),
+            const SizedBox(width: 8),
+            const Text('FinanControl'),
+          ],
+        ),
         actions: [
-          PopupMenuButton<String>(
-            tooltip: 'Exportar informe del período',
-            onSelected: (format) => _export(format, items),
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: 'pdf', child: Text('Exportar a PDF')),
-              PopupMenuItem(value: 'excel', child: Text('Exportar a Excel')),
-            ],
-            icon: const Icon(Icons.file_download_outlined),
-          ),
           IconButton(
-            tooltip: 'Cerrar sesión',
-            onPressed: authProvider.logout,
-            icon: const Icon(Icons.logout),
+            tooltip: hideBalances ? 'Mostrar saldos' : 'Ocultar saldos',
+            onPressed: () => setState(() => hideBalances = !hideBalances),
+            icon: Icon(
+              hideBalances
+                  ? Icons.visibility_off_outlined
+                  : Icons.visibility_outlined,
+            ),
+          ),
+          PopupMenuButton<String>(
+            tooltip: 'Más opciones',
+            onSelected: (action) {
+              switch (action) {
+                case 'refresh':
+                  setState(() {
+                    _dashboardData = _loadDashboardData(provider);
+                  });
+                  unawaited(provider.synchronize());
+                  break;
+                case 'pdf':
+                case 'excel':
+                case 'csv':
+                  unawaited(_export(action, items));
+                  break;
+                case 'logout':
+                  unawaited(authProvider.logout());
+                  break;
+              }
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: 'refresh',
+                child: ListTile(
+                  leading: Icon(Icons.refresh),
+                  title: Text('Actualizar'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'pdf',
+                child: ListTile(
+                  leading: Icon(Icons.picture_as_pdf_outlined),
+                  title: Text('Exportar a PDF'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'excel',
+                child: ListTile(
+                  leading: Icon(Icons.table_view_outlined),
+                  title: Text('Exportar a Excel'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'csv',
+                child: ListTile(
+                  leading: Icon(Icons.data_array_outlined),
+                  title: Text('Exportar a CSV'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'logout',
+                child: ListTile(
+                  leading: Icon(Icons.logout),
+                  title: Text('Cerrar sesión'),
+                ),
+              ),
+            ],
+            icon: const Icon(Icons.more_vert),
           ),
         ],
       ),
@@ -97,6 +234,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           items,
                           income,
                           expense,
+                          previousItems,
                           authProvider.displayName,
                         )
                       : selectedTab == 1
@@ -110,8 +248,12 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       if (format == 'pdf') {
         await ReportService.sharePdf(items);
-      } else {
+      } else if (format == 'excel') {
         await ReportService.shareExcel(items);
+      } else if (format == 'csv') {
+        await ReportService.shareCsv(items);
+      } else {
+        throw ArgumentError.value(format, 'format', 'Formato no compatible');
       }
     } catch (error) {
       if (mounted) {
@@ -122,41 +264,119 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Widget _periodControls() => Column(
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              IconButton(
-                onPressed: () => shift(-1),
-                icon: const Icon(Icons.chevron_left),
-              ),
-              Text('${month.month}/${month.year}'),
-              IconButton(
-                onPressed: () => shift(1),
-                icon: const Icon(Icons.chevron_right),
-              ),
-            ],
-          ),
-          SegmentedButton<int>(
-            segments: const [
-              ButtonSegment(value: 0, label: Text('Mes')),
-              ButtonSegment(value: 1, label: Text('1–15')),
-              ButtonSegment(value: 2, label: Text('16–fin')),
-            ],
-            selected: {half},
-            onSelectionChanged: (value) => setState(() => half = value.first),
-          ),
-        ],
-      );
+  Widget _periodControls() {
+    final range = _activeRange();
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        child: Column(
+          children: [
+            Row(
+              children: [
+                IconButton(
+                  tooltip: 'Período anterior',
+                  onPressed: () => shift(-1),
+                  icon: const Icon(Icons.chevron_left),
+                ),
+                Expanded(
+                  child: Column(
+                    children: [
+                      Text(
+                        'Período seleccionado',
+                        style: Theme.of(context).textTheme.labelMedium,
+                      ),
+                      Text(
+                        _rangeLabel(range),
+                        textAlign: TextAlign.center,
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Período siguiente',
+                  onPressed: () => shift(1),
+                  icon: const Icon(Icons.chevron_right),
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                Expanded(
+                  child: DropdownButton<String>(
+                    value: periodType,
+                    isExpanded: true,
+                    underline: const SizedBox.shrink(),
+                    onChanged: (value) {
+                      if (value != null) unawaited(_selectPeriod(value));
+                    },
+                    items: const [
+                      DropdownMenuItem(value: 'day', child: Text('Día')),
+                      DropdownMenuItem(value: 'week', child: Text('Semana')),
+                      DropdownMenuItem(
+                        value: 'fortnight',
+                        child: Text('Quincena'),
+                      ),
+                      DropdownMenuItem(value: 'month', child: Text('Mes')),
+                      DropdownMenuItem(value: 'year', child: Text('Año')),
+                      DropdownMenuItem(
+                        value: 'custom',
+                        child: Text('Rango personalizado'),
+                      ),
+                    ],
+                  ),
+                ),
+                if (periodType == 'custom')
+                  IconButton(
+                    tooltip: 'Elegir fechas',
+                    onPressed: _selectCustomRange,
+                    icon: const Icon(Icons.date_range_outlined),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _selectPeriod(String value) async {
+    final previous = periodType;
+    setState(() => periodType = value);
+    if (value == 'custom') {
+      await _selectCustomRange();
+      if (mounted && customRange == null) {
+        setState(() => periodType = previous);
+      }
+    }
+  }
+
+  Future<void> _selectCustomRange() async {
+    final initial = customRange ?? _activeRange();
+    final selected = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(2000),
+      lastDate: DateTime(2100),
+      initialDateRange: initial,
+    );
+    if (selected == null || !mounted) return;
+    setState(() {
+      periodType = 'custom';
+      customRange = selected;
+      anchor = selected.start;
+    });
+  }
 
   Widget _dashboard(
     FinanceProvider provider,
     List<Movement> items,
     int income,
     int expense,
+    List<Movement> previousItems,
     String? displayName,
   ) {
+    final previousIncome = provider.total(previousItems, true);
+    final previousExpense = provider.total(previousItems, false);
     final categories = <String, int>{};
     for (final movement in items.where((movement) => !movement.income)) {
       categories.update(
@@ -174,37 +394,46 @@ class _HomeScreenState extends State<HomeScreen> {
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: Text(
-              'Hola, $displayName',
+              'Hola, ${displayName.trim()}',
               style: Theme.of(context).textTheme.titleMedium,
             ),
           ),
         if (provider.syncing) _syncProgress(),
         if (provider.syncError != null) _syncWarning(provider),
         _periodControls(),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('Saldo del período'),
-                Text(
-                  money(income - expense),
-                  style: Theme.of(context).textTheme.headlineMedium,
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  'Ingresos: ${money(income)}',
-                  style: const TextStyle(color: Colors.greenAccent),
-                ),
-                Text(
-                  'Gastos: ${money(expense)}',
-                  style: const TextStyle(color: Colors.redAccent),
-                ),
-              ],
-            ),
-          ),
+        _periodSummary(income, expense),
+        _periodComparison(
+          income,
+          expense,
+          previousIncome,
+          previousExpense,
         ),
+        _accountsOverview(provider),
+        _financialHighlights(provider),
+        _goalsPreview(),
+        const SizedBox(height: 8),
+        Text('Accesos rápidos', style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: () => _openMovement(income: true),
+                icon: const Icon(Icons.add_circle_outline),
+                label: const Text('Registrar ingreso'),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: FilledButton.icon(
+                onPressed: () => _openMovement(),
+                icon: const Icon(Icons.remove_circle_outline),
+                label: const Text('Registrar gasto'),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
         const SizedBox(height: 12),
         Text('Gastos por categoría',
             style: Theme.of(context).textTheme.titleMedium),
@@ -219,10 +448,10 @@ class _HomeScreenState extends State<HomeScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('${category.key}: ${money(category.value)}'),
+                Text('${category.key}: ${_moneyLabel(category.value)}'),
                 LinearProgressIndicator(
-                  value: category.value / expense,
-                  color: Colors.redAccent,
+                  value: expense == 0 ? 0 : category.value / expense,
+                  color: Theme.of(context).colorScheme.error,
                 ),
               ],
             ),
@@ -242,6 +471,563 @@ class _HomeScreenState extends State<HomeScreen> {
             child: const Text('Ver todos los movimientos'),
           ),
       ],
+    );
+  }
+
+  Widget _periodSummary(int income, int expense) {
+    final scheme = Theme.of(context).colorScheme;
+    final net = income - expense;
+    final total = income + expense;
+    return Card(
+      color: scheme.primaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Flujo neto del período',
+              style: Theme.of(context)
+                  .textTheme
+                  .titleSmall
+                  ?.copyWith(color: scheme.onPrimaryContainer),
+            ),
+            const SizedBox(height: 4),
+            Semantics(
+              label: 'Flujo neto ${hideBalances ? 'oculto' : 'del período'}',
+              child: Text(
+                _moneyLabel(net),
+                style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+                      color: scheme.onPrimaryContainer,
+                      fontWeight: FontWeight.w700,
+                    ),
+              ),
+            ),
+            const SizedBox(height: 18),
+            Row(
+              children: [
+                Expanded(
+                  child: _periodMetric(
+                    'Ingresos',
+                    income,
+                    const Color(0xFF25845B),
+                    Icons.south_west,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: _periodMetric(
+                    'Gastos',
+                    expense,
+                    scheme.error,
+                    Icons.north_east,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(20),
+              child: LinearProgressIndicator(
+                minHeight: 6,
+                value: total == 0 ? 0 : income / total,
+                backgroundColor:
+                    scheme.onPrimaryContainer.withValues(alpha: 0.14),
+                color: const Color(0xFF25845B),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _periodMetric(
+    String label,
+    int amount,
+    Color color,
+    IconData icon,
+  ) =>
+      Row(
+        children: [
+          Icon(icon, size: 18, color: color),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(label, style: const TextStyle(fontSize: 12)),
+                Text(
+                  _moneyLabel(amount),
+                  style: TextStyle(color: color, fontWeight: FontWeight.w700),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
+            ),
+          ),
+        ],
+      );
+
+  Widget _periodComparison(
+    int income,
+    int expense,
+    int previousIncome,
+    int previousExpense,
+  ) =>
+      Card(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Comparación con el período anterior',
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: _comparisonMetric(
+                      'Ingresos',
+                      income,
+                      previousIncome,
+                      const Color(0xFF25845B),
+                    ),
+                  ),
+                  Expanded(
+                    child: _comparisonMetric(
+                      'Gastos',
+                      expense,
+                      previousExpense,
+                      Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+
+  Widget _comparisonMetric(
+    String title,
+    int current,
+    int previous,
+    Color color,
+  ) {
+    final comparison = previous == 0
+        ? (current == 0 ? 'Sin variación' : 'Sin base anterior')
+        : '${((current - previous) / previous * 100).round() > 0 ? '+' : ''}'
+            '${((current - previous) / previous * 100).round()}%';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(title, style: TextStyle(color: color)),
+        Text(_moneyLabel(current),
+            style: const TextStyle(fontWeight: FontWeight.w600)),
+        Text('$comparison vs. ${_moneyLabel(previous)}',
+            style: Theme.of(context).textTheme.bodySmall),
+      ],
+    );
+  }
+
+  Widget _accountsOverview(FinanceProvider provider) =>
+      FutureBuilder<Map<String, List<Map<String, Object?>>>>(
+        future: _dashboardData,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState == ConnectionState.waiting) {
+            return const Card(
+              child: ListTile(
+                leading: SizedBox.square(
+                  dimension: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                title: Text('Cargando cuentas…'),
+              ),
+            );
+          }
+          if (snapshot.hasError) {
+            return const Card(
+              child: ListTile(
+                leading: Icon(Icons.account_balance_outlined),
+                title: Text('No se pudieron cargar las cuentas'),
+                subtitle: Text('Usa Actualizar para intentarlo de nuevo.'),
+              ),
+            );
+          }
+          final records = snapshot.data ?? {};
+          final accounts = (records['account'] ?? []).where((record) {
+            final data = Map<String, Object?>.from(record['data'] as Map);
+            return data['archived'] != true;
+          }).toList();
+          final cards = (records['card'] ?? []).where((record) {
+            final data = Map<String, Object?>.from(record['data'] as Map);
+            return data['archived'] != true;
+          }).toList();
+          var total = 0;
+          for (final account in accounts) {
+            final data = Map<String, Object?>.from(account['data'] as Map);
+            total += _calculatedBalance(
+              (data['initialBalance'] as num?)?.toInt() ?? 0,
+              provider.movements
+                  .where((movement) => movement.accountId == account['_id']),
+            );
+          }
+          var availableCredit = 0;
+          for (final card in cards) {
+            final data = Map<String, Object?>.from(card['data'] as Map);
+            final limit = (data['creditLimit'] as num?)?.toInt() ?? 0;
+            final usage = provider.movements
+                .where(
+                  (movement) =>
+                      movement.cardId == card['_id'] && !movement.income,
+                )
+                .fold<int>(0, (sum, movement) => sum + movement.amount);
+            availableCredit += limit - usage;
+          }
+          return Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.account_balance_wallet_outlined,
+                          color: Theme.of(context).colorScheme.primary),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Cuentas y saldos',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () => setState(() => selectedTab = 2),
+                        child: const Text('Ver'),
+                      ),
+                    ],
+                  ),
+                  if (accounts.isEmpty)
+                    const Text('Agrega una cuenta para calcular tus saldos.')
+                  else ...[
+                    Text(
+                      'Saldo calculado total',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    Text(
+                      _moneyLabel(total),
+                      style: Theme.of(context).textTheme.headlineSmall,
+                    ),
+                    const SizedBox(height: 8),
+                    for (final account in accounts.take(3))
+                      _accountBalanceTile(account, provider),
+                    if (accounts.length > 3)
+                      Text(
+                        '+${accounts.length - 3} cuentas más',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                  ],
+                  if (cards.isNotEmpty) ...[
+                    const Divider(height: 24),
+                    Text(
+                      'Cupo disponible estimado: ${_moneyLabel(availableCredit)}',
+                    ),
+                    Text(
+                      'Basado en los consumos registrados en esta app.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          );
+        },
+      );
+
+  int _calculatedBalance(int initial, Iterable<Movement> movements) =>
+      movements.fold<int>(
+        initial,
+        (sum, movement) =>
+            sum + (movement.income ? movement.amount : -movement.amount),
+      );
+
+  Widget _accountBalanceTile(
+    Map<String, Object?> record,
+    FinanceProvider provider,
+  ) {
+    final data = Map<String, Object?>.from(record['data'] as Map);
+    final alias = data['alias'] as String?;
+    final name = alias?.isNotEmpty == true
+        ? alias!
+        : data['name'] as String? ?? 'Cuenta';
+    final balance = _calculatedBalance(
+      (data['initialBalance'] as num?)?.toInt() ?? 0,
+      provider.movements
+          .where((movement) => movement.accountId == record['_id']),
+    );
+    return ListTile(
+      dense: true,
+      contentPadding: EdgeInsets.zero,
+      leading: const Icon(Icons.account_balance_outlined),
+      title: Text(name),
+      subtitle: data['verifiedBalance'] is num
+          ? Text(
+              'Verificado: ${_moneyLabel((data['verifiedBalance'] as num).toInt())}'
+              '${data['verifiedOn'] == null ? '' : ' · ${data['verifiedOn']}'}',
+            )
+          : const Text('Saldo calculado'),
+      trailing: Text(
+        _moneyLabel(balance),
+        style: const TextStyle(fontWeight: FontWeight.w600),
+      ),
+    );
+  }
+
+  Widget _financialHighlights(FinanceProvider provider) =>
+      FutureBuilder<Map<String, List<Map<String, Object?>>>>(
+        future: _dashboardData,
+        builder: (context, snapshot) {
+          if (!snapshot.hasData) return const SizedBox.shrink();
+          final records = snapshot.data!;
+          final debts = records['debt'] ?? [];
+          final debtTotal = debts.fold<int>(0, (sum, record) {
+            final data = Map<String, Object?>.from(record['data'] as Map);
+            return sum + ((data['remainingAmount'] as num?)?.toInt() ?? 0);
+          });
+          final budgetDate =
+              periodType == 'custom' ? customRange?.start ?? anchor : anchor;
+          final budgets = records['budget'] ?? [];
+          final budgetRows = <Widget>[];
+          for (final budget in budgets.take(3)) {
+            final data = Map<String, Object?>.from(budget['data'] as Map);
+            final startsOn =
+                DateTime.tryParse(data['startsOn'] as String? ?? '');
+            if (startsOn == null || startsOn.isAfter(budgetDate)) continue;
+            final range = data['period'] == 'fortnightly'
+                ? DashboardPeriod.fortnight(budgetDate)
+                : DateTimeRange(
+                    start: DateTime(budgetDate.year, budgetDate.month),
+                    end: DateTime(budgetDate.year, budgetDate.month + 1, 0),
+                  );
+            final category = data['category'] as String? ?? '';
+            final used = provider.movements
+                .where((movement) =>
+                    !movement.income &&
+                    !movement.date.isBefore(range.start) &&
+                    !movement.date.isAfter(range.end) &&
+                    !movement.date.isBefore(startsOn) &&
+                    (category.isEmpty || movement.category == category))
+                .fold<int>(0, (sum, movement) => sum + movement.amount);
+            final amount = (data['amount'] as num?)?.toInt() ?? 0;
+            budgetRows.add(
+              ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                title: Text(data['name'] as String? ?? 'Presupuesto'),
+                subtitle: Text(
+                    'Usado: ${_moneyLabel(used)} / ${_moneyLabel(amount)}'),
+                trailing: Text(
+                  _moneyLabel(amount - used),
+                  style: TextStyle(
+                    color: amount - used < 0
+                        ? Theme.of(context).colorScheme.error
+                        : Theme.of(context).colorScheme.primary,
+                  ),
+                ),
+              ),
+            );
+          }
+          final payments = _upcomingPayments(records);
+          if (debtTotal == 0 && budgetRows.isEmpty && payments.isEmpty) {
+            return const SizedBox.shrink();
+          }
+          return Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Alertas y próximos pagos',
+                      style: Theme.of(context).textTheme.titleMedium),
+                  if (debtTotal > 0)
+                    ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.request_quote_outlined),
+                      title: const Text('Deudas pendientes'),
+                      trailing: Text(_moneyLabel(debtTotal)),
+                    ),
+                  ...budgetRows,
+                  for (final payment in payments.take(3))
+                    ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.event_outlined),
+                      title: Text(payment.title),
+                      subtitle: Text(
+                        '${_dateLabel(payment.date)} · ${payment.subtitle}',
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          );
+        },
+      );
+
+  List<({DateTime date, String title, String subtitle})> _upcomingPayments(
+    Map<String, List<Map<String, Object?>>> records,
+  ) {
+    final today = DateTime.now();
+    final todayStart = DateTime(today.year, today.month, today.day);
+    final cutoff = todayStart.add(const Duration(days: 31));
+    final payments = <({DateTime date, String title, String subtitle})>[];
+    for (final record in records['recurring'] ?? []) {
+      final data = Map<String, Object?>.from(record['data'] as Map);
+      final date = DateTime.tryParse(data['nextDate'] as String? ?? '');
+      if (data['enabled'] == true &&
+          date != null &&
+          !date.isBefore(todayStart) &&
+          !date.isAfter(cutoff)) {
+        payments.add((
+          date: date,
+          title: data['name'] as String? ?? 'Pago recurrente',
+          subtitle:
+              'Programado: ${_moneyLabel((data['amount'] as num?)?.toInt() ?? 0)}',
+        ));
+      }
+    }
+    for (final record in records['debt'] ?? []) {
+      final data = Map<String, Object?>.from(record['data'] as Map);
+      final date = DateTime.tryParse(data['dueDate'] as String? ?? '');
+      if (date != null && !date.isBefore(todayStart) && !date.isAfter(cutoff)) {
+        payments.add((
+          date: date,
+          title: 'Pago de deuda: ${data['name'] as String? ?? ''}',
+          subtitle:
+              'Pendiente: ${_moneyLabel((data['remainingAmount'] as num?)?.toInt() ?? 0)}',
+        ));
+      }
+    }
+    for (final record in records['card'] ?? []) {
+      final data = Map<String, Object?>.from(record['data'] as Map);
+      if (data['archived'] == true) continue;
+      final dueDay = (data['dueDay'] as num?)?.toInt();
+      if (dueDay == null) continue;
+      var date = DateTime(
+        today.year,
+        today.month,
+        dueDay.clamp(1, DateTime(today.year, today.month + 1, 0).day).toInt(),
+      );
+      if (date.isBefore(todayStart)) {
+        final nextMonth = DateTime(today.year, today.month + 1);
+        date = DateTime(
+          nextMonth.year,
+          nextMonth.month,
+          dueDay
+              .clamp(1, DateTime(nextMonth.year, nextMonth.month + 1, 0).day)
+              .toInt(),
+        );
+      }
+      if (!date.isAfter(cutoff)) {
+        payments.add((
+          date: date,
+          title: 'Pago de tarjeta: ${data['name'] as String? ?? ''}',
+          subtitle: 'Fecha límite configurada',
+        ));
+      }
+    }
+    payments.sort((left, right) => left.date.compareTo(right.date));
+    return payments;
+  }
+
+  Widget _goalsPreview() =>
+      FutureBuilder<Map<String, List<Map<String, Object?>>>>(
+        future: _dashboardData,
+        builder: (context, snapshot) {
+          if (!snapshot.hasData) return const SizedBox.shrink();
+          final goals = (snapshot.data!['goal'] ?? []).where((record) {
+            final data = Map<String, Object?>.from(record['data'] as Map);
+            final target = (data['targetAmount'] as num?)?.toInt() ?? 0;
+            final saved = (data['savedAmount'] as num?)?.toInt() ?? 0;
+            return target > 0 && saved < target;
+          }).toList();
+          if (goals.isEmpty) return const SizedBox.shrink();
+          return Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.flag_outlined,
+                          color: Theme.of(context).colorScheme.primary),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text('Metas destacadas',
+                            style: Theme.of(context).textTheme.titleMedium),
+                      ),
+                      TextButton(
+                        onPressed: () => setState(() => selectedTab = 2),
+                        child: const Text('Ver'),
+                      ),
+                    ],
+                  ),
+                  for (final goal in goals.take(2))
+                    Builder(
+                      builder: (context) {
+                        final data =
+                            Map<String, Object?>.from(goal['data'] as Map);
+                        final target = (data['targetAmount'] as num).toInt();
+                        final saved = (data['savedAmount'] as num).toInt();
+                        return Padding(
+                          padding: const EdgeInsets.only(top: 12),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      data['name'] as String? ?? 'Meta',
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                  Text(
+                                      '${(saved / target * 100).clamp(0, 100).round()}%'),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              LinearProgressIndicator(
+                                value: (saved / target).clamp(0, 1).toDouble(),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                '${_moneyLabel(saved)} de ${_moneyLabel(target)} · '
+                                'Faltan ${_moneyLabel(target - saved)}',
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                ],
+              ),
+            ),
+          );
+        },
+      );
+
+  Future<void> _openMovement({bool income = false}) async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => MovementScreen(initialIncome: income),
+      ),
     );
   }
 
@@ -294,7 +1080,9 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _movementTile(FinanceProvider provider, Movement movement) => ListTile(
         leading: Icon(
           movement.income ? Icons.south_west : Icons.north_east,
-          color: movement.income ? Colors.greenAccent : Colors.redAccent,
+          color: movement.income
+              ? const Color(0xFF25845B)
+              : Theme.of(context).colorScheme.error,
         ),
         title: Text(movement.title),
         subtitle: Text(
@@ -302,9 +1090,11 @@ class _HomeScreenState extends State<HomeScreen> {
           '${movement.description.isEmpty ? '' : ' · ${movement.description}'}',
         ),
         trailing: Text(
-          '${movement.income ? '+' : '-'}${money(movement.amount)}',
+          '${movement.income ? '+' : '-'}${_moneyLabel(movement.amount)}',
           style: TextStyle(
-            color: movement.income ? Colors.greenAccent : Colors.redAccent,
+            color: movement.income
+                ? const Color(0xFF25845B)
+                : Theme.of(context).colorScheme.error,
           ),
         ),
         onTap: () => Navigator.push(

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:excel/excel.dart';
@@ -97,6 +98,46 @@ class ReportService {
       ),
     );
   }
+
+  static Future<void> shareCsv(List<Movement> movements) async {
+    final rows = [
+      const [
+        'Fecha',
+        'Tipo',
+        'Nombre',
+        'Categoría',
+        'Valor COP',
+        'Descripción'
+      ],
+      ...movements.map(
+        (movement) => [
+          _date(movement.date),
+          movement.income ? 'Ingreso' : 'Gasto',
+          movement.title,
+          movement.category,
+          movement.amount.toString(),
+          movement.description,
+        ],
+      ),
+    ];
+    final csv = rows.map((row) => row.map(_csvCell).join(',')).join('\r\n');
+    final bytes = Uint8List.fromList(utf8.encode('\uFEFF$csv'));
+    await SharePlus.instance.share(
+      ShareParams(
+        subject: 'Informe financiero FinanControl',
+        files: [
+          XFile.fromData(
+            bytes,
+            mimeType: 'text/csv',
+            name: 'financontrol-informe.csv',
+          ),
+        ],
+        fileNameOverrides: const ['financontrol-informe.csv'],
+      ),
+    );
+  }
+
+  static String _csvCell(String value) => '"${value.replaceAll('"', '""')}"';
 
   static String _date(DateTime date) =>
       '${date.day.toString().padLeft(2, '0')}/${date.month.toString().padLeft(2, '0')}/${date.year}';

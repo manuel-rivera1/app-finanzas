@@ -8,7 +8,12 @@ import '../providers/finance_provider.dart';
 
 class MovementScreen extends StatefulWidget {
   final Movement? movement;
-  const MovementScreen({super.key, this.movement});
+  final bool initialIncome;
+  const MovementScreen({
+    super.key,
+    this.movement,
+    this.initialIncome = false,
+  });
   @override
   State<MovementScreen> createState() => _MovementScreenState();
 }
@@ -20,7 +25,7 @@ class _MovementScreenState extends State<MovementScreen> {
       TextEditingController(text: widget.movement?.description ?? '');
   late final amount =
       TextEditingController(text: widget.movement?.amount.toString() ?? '');
-  late bool income = widget.movement?.income ?? false;
+  late bool income = widget.movement?.income ?? widget.initialIncome;
   late String category = widget.movement?.category ?? 'Otros';
   late DateTime date = widget.movement?.date ?? DateTime.now();
   String? accountId;
