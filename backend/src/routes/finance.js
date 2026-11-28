@@ -36,6 +36,12 @@ const optionalArchived = data =>
   data.archived === undefined || typeof data.archived === 'boolean';
 const onlyKeys = (data, allowed) =>
   Object.keys(data).every(key => allowed.includes(key));
+function withoutGoalMilestones(data) {
+  const copy = { ...data };
+  delete copy.milestones;
+  delete copy.milestoneVersion;
+  return copy;
+}
 
 const validators = {
   category: data =>
@@ -93,8 +99,11 @@ const validators = {
     nonEmpty(data.name, 120) &&
     integer(data.amount) &&
     data.amount > 0 &&
-    ['monthly', 'fortnightly'].includes(data.period) &&
+    ['weekly', 'fortnightly', 'monthly', 'custom'].includes(data.period) &&
     date(data.startsOn) &&
+    (data.period === 'custom'
+      ? date(data.endsOn) && data.endsOn >= data.startsOn
+      : data.endsOn === undefined || data.endsOn === '') &&
     (data.category === '' || data.category === undefined || nonEmpty(data.category, 80)),
   goal: data =>
     nonEmpty(data.name, 120) &&
@@ -168,7 +177,7 @@ router.post('/:type', async (req, res) => {
       await FinanceItem.create({
         ...filter,
         clientId,
-        data,
+        data: req.params.type === 'goal' ? withoutGoalMilestones(data) : data,
       }),
     );
   } catch (error) {
@@ -195,6 +204,14 @@ router.put('/:type/:id', async (req, res) => {
     userId: req.user.id,
     type: req.params.type,
     deletedAt: null,
+    ...(req.params.type === 'goal' ? {
+      $expr: {
+        $lte: [
+          { $ifNull: [{ $max: '$data.milestones.amount' }, 0] },
+          data.targetAmount,
+        ],
+      },
+    } : {}),
   };
   const update =
     req.params.type === 'goal'
@@ -204,7 +221,7 @@ router.put('/:type/:id', async (req, res) => {
               data: {
                 $mergeObjects: [
                   '$data',
-                  { $literal: data },
+                  { $literal: withoutGoalMilestones(data) },
                   { savedAmount: '$data.savedAmount' },
                 ],
               },
@@ -220,7 +237,16 @@ router.put('/:type/:id', async (req, res) => {
       ? { new: true }
       : { new: true, runValidators: true },
   );
-  return item ? res.json(item) : res.sendStatus(404);
+  if (item) return res.json(item);
+  if (filter.$expr) {
+    const { $expr, ...ownerFilter } = filter;
+    if (await FinanceItem.exists(ownerFilter)) {
+      return res.status(409).json({
+        error: 'Ajusta los hitos antes de reducir el objetivo de ahorro',
+      });
+    }
+  }
+  return res.sendStatus(404);
 });
 
 router.delete('/:type/:id', async (req, res) => {

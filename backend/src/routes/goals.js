@@ -90,6 +90,69 @@ router.param('accountId', (req, res, next, id) =>
     : res.status(400).json({ error: 'ID de cuenta inválido' }),
 );
 
+router.put('/:goalId/milestones', async (req, res) => {
+  const { version, milestones } = req.body ?? {};
+  if (
+    !Number.isSafeInteger(version) ||
+    version < 0 ||
+    version >= Number.MAX_SAFE_INTEGER ||
+    !Array.isArray(milestones) ||
+    milestones.length > 12 ||
+    milestones.some(item =>
+      !item ||
+      typeof item.label !== 'string' ||
+      !item.label.trim() ||
+      item.label.length > 80 ||
+      !Number.isSafeInteger(item.amount) ||
+      item.amount <= 0,
+    ) ||
+    new Set(milestones.map(item => item.amount)).size !== milestones.length
+  ) {
+    return res.status(400).json({ error: 'Hitos de ahorro inválidos' });
+  }
+  const ordered = milestones
+    .map(({ label, amount }) => ({ label: label.trim(), amount }))
+    .sort((left, right) => left.amount - right.amount);
+  const threshold = ordered.at(-1)?.amount ?? 0;
+  const filter = {
+    _id: req.params.goalId,
+    userId: req.user.id,
+    type: 'goal',
+    deletedAt: null,
+  };
+  const changed = await FinanceItem.findOneAndUpdate(
+    {
+      ...filter,
+      $expr: {
+        $and: [
+          { $eq: [{ $ifNull: ['$data.milestoneVersion', 0] }, version] },
+          { $gte: ['$data.targetAmount', threshold] },
+        ],
+      },
+    },
+    { $set: { 'data.milestones': ordered, 'data.milestoneVersion': version + 1 } },
+    { new: true },
+  );
+  if (changed) return res.json({ milestones: ordered, version: version + 1 });
+
+  const current = await FinanceItem.findOne(filter);
+  if (!current) return res.sendStatus(404);
+  if (
+    current.data.milestoneVersion === version + 1 &&
+    current.data.milestones?.length === ordered.length &&
+    ordered.every(({ label, amount }, index) =>
+      current.data.milestones[index].label === label &&
+      current.data.milestones[index].amount === amount,
+    )
+  ) {
+    return res.json({ milestones: ordered, version: version + 1 });
+  }
+  if (threshold > current.data.targetAmount) {
+    return res.status(400).json({ error: 'El hito supera el objetivo de ahorro' });
+  }
+  return res.status(409).json({ error: 'Los hitos cambiaron en otro dispositivo' });
+});
+
 router.get('/:goalId/reservations', async (req, res) => {
   const goal = await FinanceItem.exists({
     _id: req.params.goalId,

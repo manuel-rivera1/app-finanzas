@@ -487,7 +487,8 @@ void main() {
       final requestPath = request.uri.path;
       if (request.method == 'GET' &&
           (requestPath == '/api/movements' ||
-              requestPath == '/api/transfers')) {
+              requestPath == '/api/transfers' ||
+              requestPath.startsWith('/api/classification/'))) {
         await reply(HttpStatus.ok, []);
       } else if (request.method == 'GET' &&
           requestPath == '/api/finance/goal') {
@@ -659,6 +660,7 @@ void main() {
       } else if (request.method == 'GET' &&
           (request.uri.path == '/api/movements' ||
               request.uri.path == '/api/transfers' ||
+              request.uri.path.startsWith('/api/classification/') ||
               request.uri.path == '/api/finance/goal')) {
         await reply(HttpStatus.ok, []);
       } else {

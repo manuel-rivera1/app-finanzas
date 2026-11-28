@@ -111,6 +111,10 @@ class FinanceProvider extends ChangeNotifier {
 
   Future<void> save(Movement movement) async {
     await db.save(movement);
+    await refreshMovementsAfterLocalWrite();
+  }
+
+  Future<void> refreshMovementsAfterLocalWrite() async {
     movements = await db.all();
     error = null;
     _notify();

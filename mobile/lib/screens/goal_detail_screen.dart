@@ -3,22 +3,28 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
+import '../data/database.dart';
 import '../models/goal_entry.dart';
+import '../models/goal_milestone.dart';
 import '../models/goal_reservation.dart';
 import '../providers/finance_provider.dart';
+import '../utils/goal_pace.dart';
 import '../utils/goal_projection.dart';
 import '../utils/money.dart';
+import 'goal_milestones_panel.dart';
 import 'goal_simulator_dialog.dart';
 
 class GoalDetailScreen extends StatefulWidget {
   const GoalDetailScreen({
     required this.goal,
     required this.onGoalChanged,
+    this.startContribution = false,
     super.key,
   });
 
   final Map<String, Object?> goal;
   final ValueChanged<Map<String, Object?>> onGoalChanged;
+  final bool startContribution;
 
   @override
   State<GoalDetailScreen> createState() => _GoalDetailScreenState();
@@ -29,6 +35,7 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
   late Future<List<GoalEntry>> _entries;
   late Future<List<GoalReservation>> _reservations;
   late Future<List<Map<String, Object?>>> _accounts;
+  bool _contributionOpened = false;
 
   String get _goalId => _goal['_id'] as String;
   Map<String, Object?> get _data =>
@@ -43,21 +50,40 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
     _entries = finance.goalEntries(_goalId);
     _reservations = finance.goalReservations(_goalId);
     _accounts = finance.db.records('account');
+    if (widget.startContribution) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => unawaited(_openInitialContribution()),
+      );
+    }
+  }
+
+  Future<void> _openInitialContribution() async {
+    try {
+      await _entries;
+    } catch (_) {
+      return;
+    }
+    if (mounted &&
+        !_contributionOpened &&
+        ModalRoute.of(context)?.isCurrent == true) {
+      await _recordEntry('contribution');
+    }
   }
 
   Future<void> _refresh() async {
-    final finance = context.read<FinanceProvider>();
-    setState(() {
-      _entries = finance.goalEntries(_goalId);
-      _reservations = finance.goalReservations(_goalId);
-      _accounts = finance.db.records('account');
-    });
-    await _entries;
-    await _reservations;
-    await _accounts;
+    try {
+      await _reloadGoal();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo actualizar la meta: $error')),
+        );
+      }
+    }
   }
 
   Future<void> _recordEntry(String operation) async {
+    if (operation == 'contribution') _contributionOpened = true;
     final amount = TextEditingController();
     final note = TextEditingController();
     var kind = 'manual';
@@ -173,16 +199,8 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
             date: entryDate,
             note: note.text,
           );
-      final records = await context.read<FinanceProvider>().db.records('goal');
-      final updated = records.where((item) => item['_id'] == _goalId);
-      if (updated.isNotEmpty && mounted) {
-        setState(() => _goal = updated.first);
-        widget.onGoalChanged(updated.first);
-      }
+      await _reloadGoal();
       if (mounted) {
-        setState(() {
-          _entries = context.read<FinanceProvider>().goalEntries(_goalId);
-        });
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
               content: Text('Cambio guardado y en cola de sincronización.')),
@@ -480,20 +498,45 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
   }
 
   Future<void> _reloadGoal() async {
+    if (!mounted) return;
     final finance = context.read<FinanceProvider>();
+    final goalId = _goalId;
     final records = await finance.db.records('goal');
-    final matches = records.where((item) => item['_id'] == _goalId);
-    if (matches.isNotEmpty && mounted) {
-      setState(() => _goal = matches.first);
-      widget.onGoalChanged(matches.first);
+    if (!mounted) return;
+    final match = records.where((item) => item['_id'] == goalId).firstOrNull;
+    if (match != null) {
+      GoalMilestone.preserveLatest(match['data'] as Map, _data);
     }
+    setState(() {
+      if (match != null) _goal = match;
+      _entries = finance.goalEntries(goalId);
+      _reservations = finance.goalReservations(goalId);
+      _accounts = finance.db.records('account');
+    });
+    if (match != null) widget.onGoalChanged(match);
+    await _entries;
+  }
+
+  Future<void> _saveMilestones(List<GoalMilestone> milestones) async {
+    final database = context.read<FinanceProvider>().db;
+    final ordered = milestones.toList()
+      ..sort((left, right) => left.amount.compareTo(right.amount));
+    final version = await database.saveGoalMilestones(
+      goalId: _goalId,
+      version: (_data['milestoneVersion'] as int?) ?? 0,
+      milestones: ordered,
+    );
     if (mounted) {
-      setState(() => _entries = finance.goalEntries(_goalId));
-      await _entries;
-      setState(() {
-        _reservations = finance.goalReservations(_goalId);
-        _accounts = finance.db.records('account');
-      });
+      final updated = {
+        ..._goal,
+        'data': {
+          ..._data,
+          'milestones': ordered.map((item) => item.toMap()).toList(),
+          'milestoneVersion': version,
+        },
+      };
+      setState(() => _goal = updated);
+      widget.onGoalChanged(updated);
     }
   }
 
@@ -761,6 +804,7 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
                                   '${projection.monthlyContribution == null ? '—' : money(projection.monthlyContribution!)}',
                     ),
                   ),
+                  _paceTile(targetDate),
                   ListTile(
                     leading: const Icon(Icons.calculate_outlined),
                     title: const Text('Simulador de ahorro'),
@@ -772,6 +816,13 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
                   ),
                 ],
               ),
+            ),
+            const SizedBox(height: 12),
+            GoalMilestonesPanel(
+              items: GoalMilestone.readList(data['milestones']),
+              target: _target,
+              saved: _saved,
+              onChanged: _saveMilestones,
             ),
             const SizedBox(height: 12),
             _reservationPanel(),
@@ -821,6 +872,50 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
       ),
     );
   }
+
+  Widget _paceTile(DateTime? targetDate) => FutureBuilder<List<GoalEntry>>(
+        future: _entries,
+        builder: (context, snapshot) {
+          final entries = snapshot.data;
+          if (entries == null) return const SizedBox.shrink();
+          final createdAt =
+              DateTime.tryParse(_goal['createdAt'] as String? ?? '')?.toLocal();
+          final pace = GoalPace.calculate(
+            target: _target,
+            saved: _saved,
+            now: DateTime.now(),
+            start: createdAt,
+            deadline: targetDate,
+            entries: entries,
+          );
+          final title = switch (pace.status) {
+            GoalPaceStatus.noSchedule => 'Sin calendario de ahorro',
+            GoalPaceStatus.reviewRequired => 'Ritmo pendiente de revisión',
+            GoalPaceStatus.completed => 'Meta alcanzada',
+            GoalPaceStatus.onTrack => 'Al ritmo esperado',
+            GoalPaceStatus.ahead => 'Por delante del ritmo esperado',
+            GoalPaceStatus.behind => 'Por debajo del ritmo esperado',
+            GoalPaceStatus.overdue => 'Plazo vencido',
+          };
+          final expected = pace.expected;
+          return ListTile(
+            leading: const Icon(Icons.timeline_outlined),
+            title: Text(title),
+            subtitle: Text(
+              expected == null
+                  ? switch (pace.status) {
+                      GoalPaceStatus.reviewRequired =>
+                        'Resuelve los conflictos del historial para calcular el ritmo.',
+                      GoalPaceStatus.noSchedule =>
+                        'Usa una fecha objetivo posterior al inicio de la meta.',
+                      _ => 'Ahorrado a hoy: ${money(pace.actual)}',
+                    }
+                  : 'A hoy: ${money(pace.actual)} · '
+                      'Esperado a ritmo constante: ${money(expected)}',
+            ),
+          );
+        },
+      );
 
   Widget _reservationPanel() => Card(
         child: Padding(

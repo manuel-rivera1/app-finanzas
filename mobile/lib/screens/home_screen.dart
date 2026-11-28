@@ -1,17 +1,31 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
+import '../data/database.dart';
 import '../models/movement.dart';
+import '../models/bank_review.dart';
 import '../models/transfer.dart';
 import '../providers/auth_provider.dart';
+import '../providers/bank_inbox_controller.dart';
 import '../providers/finance_provider.dart';
 import '../services/report_service.dart';
+import '../utils/budget_period.dart';
+import '../theme/app_theme.dart';
 import '../utils/dashboard_period.dart';
+import '../utils/local_categorizer.dart';
 import '../utils/money.dart';
 import '../utils/transfer_balance.dart';
+import '../utils/movement_csv.dart';
+import 'app_privacy_screen.dart';
+import 'bank_inbox_screen.dart';
+import 'csv_import_screen.dart';
 import 'finance_modules_screen.dart';
+import 'goal_detail_screen.dart';
 import 'movement_screen.dart';
+import 'transfer_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -21,10 +35,27 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
+  static const _dashboardLabels = {
+    'comparison': 'Comparación con el período anterior',
+    'pending': 'Movimientos pendientes',
+    'timeline': 'Evolución del flujo',
+    'accounts': 'Cuentas y saldos',
+    'planning': 'Presupuestos y pagos',
+    'goals': 'Metas destacadas',
+    'quick': 'Accesos rápidos',
+    'categories': 'Gastos por categoría',
+    'recent': 'Movimientos recientes',
+  };
   DateTime anchor = DateTime.now();
   String periodType = 'month';
   DateTimeRange? customRange;
   bool hideBalances = false;
+  bool _openedGoals = false;
+  bool _haptics = true;
+  String _movementQuery = '';
+  bool? _movementIncome;
+  List<String> _dashboardOrder = _dashboardLabels.keys.toList();
+  Set<String> _dashboardHidden = {};
   int selectedTab = 0;
   Future<Map<String, List<Map<String, Object?>>>>? _dashboardData;
 
@@ -32,6 +63,121 @@ class _HomeScreenState extends State<HomeScreen> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _dashboardData ??= _loadDashboardData(context.read<FinanceProvider>());
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_restoreHaptics());
+    unawaited(_restoreDashboardLayout());
+  }
+
+  Future<void> _restoreDashboardLayout() async {
+    final service = context.read<AuthProvider>().service;
+    try {
+      final userId = await service.userId;
+      if (userId == null) return;
+      final stored = await service.readDashboardLayout(userId);
+      if (!mounted || stored == null) return;
+      final layout = jsonDecode(stored) as Map;
+      final order = (layout['order'] as List)
+          .whereType<String>()
+          .where(_dashboardLabels.containsKey)
+          .toSet();
+      final hidden = (layout['hidden'] as List).whereType<String>().toSet();
+      setState(() {
+        _dashboardOrder = {...order, ..._dashboardLabels.keys}.toList();
+        _dashboardHidden = hidden;
+      });
+    } catch (_) {
+      // Keep the default layout if a saved preference cannot be decoded.
+    }
+  }
+
+  Future<void> _customizeDashboard(AuthProvider auth) async {
+    final userId = await auth.service.userId;
+    if (!mounted || userId == null) return;
+    final order = [..._dashboardOrder];
+    final hidden = {..._dashboardHidden};
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: const Text('Personalizar Inicio'),
+          content: SizedBox(
+            width: 440,
+            height: 390,
+            child: ReorderableListView(
+              buildDefaultDragHandles: false,
+              onReorderItem: (oldIndex, newIndex) => update(() {
+                final key = order.removeAt(oldIndex);
+                order.insert(newIndex, key);
+              }),
+              children: [
+                for (final (index, key) in order.indexed)
+                  ListTile(
+                    key: ValueKey(key),
+                    title: Text(_dashboardLabels[key]!),
+                    leading: Semantics(
+                      label: _dashboardLabels[key],
+                      child: Switch(
+                        value: !hidden.contains(key),
+                        onChanged: (enabled) => update(() {
+                          if (enabled) {
+                            hidden.remove(key);
+                          } else {
+                            hidden.add(key);
+                          }
+                        }),
+                      ),
+                    ),
+                    trailing: ReorderableDragStartListener(
+                      index: index,
+                      child: const Icon(Icons.drag_handle),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('Cancelar')),
+            FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, true),
+                child: const Text('Guardar')),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || saved != true) return;
+    try {
+      await auth.service.saveDashboardLayout(
+        userId,
+        jsonEncode({'order': order, 'hidden': hidden.toList()}),
+      );
+      if (mounted) {
+        setState(() {
+          _dashboardOrder = order;
+          _dashboardHidden = hidden;
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('No se pudo guardar la personalización de Inicio.'),
+        ));
+      }
+    }
+  }
+
+  Future<void> _restoreHaptics() async {
+    try {
+      final value = await context.read<AuthProvider>().service.readHaptics();
+      if (mounted) setState(() => _haptics = value);
+    } catch (_) {
+      if (mounted) setState(() => _haptics = false);
+    }
   }
 
   Future<Map<String, List<Map<String, Object?>>>> _loadDashboardData(
@@ -131,82 +277,26 @@ class _HomeScreenState extends State<HomeScreen> {
                   : Icons.visibility_outlined,
             ),
           ),
-          PopupMenuButton<String>(
-            tooltip: 'Más opciones',
-            onSelected: (action) {
-              switch (action) {
-                case 'refresh':
-                  setState(() {
-                    _dashboardData = _loadDashboardData(provider);
-                  });
-                  unawaited(provider.synchronize());
-                  break;
-                case 'pdf':
-                case 'excel':
-                case 'csv':
-                  unawaited(_export(action, items));
-                  break;
-                case 'logout':
-                  unawaited(authProvider.logout());
-                  break;
-              }
-            },
-            itemBuilder: (_) => const [
-              PopupMenuItem(
-                value: 'refresh',
-                child: ListTile(
-                  leading: Icon(Icons.refresh),
-                  title: Text('Actualizar'),
-                ),
-              ),
-              PopupMenuItem(
-                value: 'pdf',
-                child: ListTile(
-                  leading: Icon(Icons.picture_as_pdf_outlined),
-                  title: Text('Exportar a PDF'),
-                ),
-              ),
-              PopupMenuItem(
-                value: 'excel',
-                child: ListTile(
-                  leading: Icon(Icons.table_view_outlined),
-                  title: Text('Exportar a Excel'),
-                ),
-              ),
-              PopupMenuItem(
-                value: 'csv',
-                child: ListTile(
-                  leading: Icon(Icons.data_array_outlined),
-                  title: Text('Exportar a CSV'),
-                ),
-              ),
-              PopupMenuItem(
-                value: 'logout',
-                child: ListTile(
-                  leading: Icon(Icons.logout),
-                  title: Text('Cerrar sesión'),
-                ),
-              ),
-            ],
-            icon: const Icon(Icons.more_vert),
-          ),
         ],
-      ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: () => Navigator.push(
-          context,
-          MaterialPageRoute(builder: (_) => const MovementScreen()),
-        ),
-        child: const Icon(Icons.add),
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: selectedTab,
-        onDestinationSelected: (index) => setState(() => selectedTab = index),
+        labelBehavior: NavigationDestinationLabelBehavior.onlyShowSelected,
+        onDestinationSelected: (index) {
+          if (index == 2) {
+            unawaited(_quickCreate(provider));
+            return;
+          }
+          setState(() {
+            selectedTab = index;
+            if (index == 3) _openedGoals = true;
+          });
+        },
         destinations: const [
           NavigationDestination(
             icon: Icon(Icons.space_dashboard_outlined),
             selectedIcon: Icon(Icons.space_dashboard),
-            label: 'Resumen',
+            label: 'Inicio',
           ),
           NavigationDestination(
             icon: Icon(Icons.receipt_long_outlined),
@@ -214,9 +304,18 @@ class _HomeScreenState extends State<HomeScreen> {
             label: 'Movimientos',
           ),
           NavigationDestination(
-            icon: Icon(Icons.account_balance_wallet_outlined),
-            selectedIcon: Icon(Icons.account_balance_wallet),
-            label: 'Finanzas',
+            icon: Icon(Icons.add_circle, size: 34),
+            label: 'Crear',
+            tooltip: 'Crear movimiento, transferencia o aporte',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.flag_outlined),
+            selectedIcon: Icon(Icons.flag),
+            label: 'Metas',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.more_horiz),
+            label: 'Más',
           ),
         ],
       ),
@@ -229,22 +328,178 @@ class _HomeScreenState extends State<HomeScreen> {
                     child: Text('${provider.error}\nReintentar'),
                   ),
                 )
-              : AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 220),
-                  child: selectedTab == 0
-                      ? _dashboard(
-                          provider,
-                          items,
-                          income,
-                          expense,
-                          previousItems,
-                          authProvider.displayName,
-                        )
-                      : selectedTab == 1
-                          ? _history(provider, items)
-                          : const FinanceModulesScreen(),
+              : IndexedStack(
+                  index: selectedTab,
+                  children: [
+                    _dashboard(
+                      provider,
+                      items,
+                      income,
+                      expense,
+                      previousItems,
+                      authProvider.displayName,
+                    ),
+                    _history(provider, items),
+                    const SizedBox.shrink(),
+                    if (_openedGoals)
+                      const FinanceModulesScreen(onlyGoals: true)
+                    else
+                      const SizedBox.shrink(),
+                    _more(provider, authProvider, items),
+                  ],
                 ),
     );
+  }
+
+  Widget _more(
+          FinanceProvider provider, AuthProvider auth, List<Movement> items) =>
+      ListView(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
+        children: [
+          _moreAction(Icons.account_balance_wallet_outlined, 'Finanzas',
+              () => _openScreen(const FinanceModulesScreen())),
+          _moreAction(Icons.inbox_outlined, 'Bandeja bancaria',
+              () => _openScreen(const BankInboxScreen())),
+          _moreAction(Icons.dashboard_customize_outlined, 'Personalizar Inicio',
+              () => _customizeDashboard(auth)),
+          if (AppPrivacyScreen.supported)
+            _moreAction(Icons.lock_outline, 'Privacidad',
+                () => _openScreen(const AppPrivacyScreen())),
+          SwitchListTile(
+            secondary: const Icon(Icons.vibration),
+            title: const Text('Vibración al abrir el menú de creación'),
+            value: _haptics,
+            onChanged: (enabled) async {
+              await auth.service.saveHaptics(enabled);
+              if (mounted) setState(() => _haptics = enabled);
+            },
+          ),
+          _moreAction(Icons.sync, 'Actualizar y sincronizar', () {
+            setState(() => _dashboardData = _loadDashboardData(provider));
+            unawaited(provider.synchronize());
+          }),
+          const Divider(),
+          _moreAction(Icons.file_open_outlined, 'Importar movimientos CSV',
+              () => _importCsv(provider, auth)),
+          _moreAction(Icons.picture_as_pdf_outlined, 'Exportar a PDF',
+              () => _export('pdf', items)),
+          _moreAction(Icons.table_view_outlined, 'Exportar a Excel',
+              () => _export('excel', items)),
+          _moreAction(Icons.data_array_outlined, 'Exportar a CSV',
+              () => _export('csv', items)),
+          const Divider(),
+          _moreAction(Icons.logout, 'Cerrar sesión', auth.logout),
+        ],
+      );
+
+  ListTile _moreAction(IconData icon, String label, VoidCallback onTap) =>
+      ListTile(leading: Icon(icon), title: Text(label), onTap: onTap);
+
+  Future<void> _openScreen(Widget screen) => Navigator.of(context)
+      .push<void>(MaterialPageRoute(builder: (_) => screen));
+
+  Future<void> _importCsv(FinanceProvider provider, AuthProvider auth) async {
+    final accountId = await auth.service.userId;
+    if (!mounted || accountId == null) return;
+    final result = await Navigator.of(context).push<CsvMovementImportResult>(
+      MaterialPageRoute(
+        builder: (_) => CsvImportScreen(
+          onImport: (preview) => provider.db
+              .importCsvMovements(preview, expectedAccountId: accountId),
+        ),
+      ),
+    );
+    if (!mounted || result == null) return;
+    if (result.imported > 0) {
+      try {
+        await provider.refreshMovementsAfterLocalWrite();
+      } catch (_) {
+        if (mounted) unawaited(provider.load());
+      }
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(
+            '${result.imported} importados · ${result.skipped} ya registrados'),
+      ));
+    }
+  }
+
+  Future<void> _quickCreate(FinanceProvider provider) async {
+    if (_haptics) unawaited(HapticFeedback.selectionClick());
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _moreAction(Icons.north_east, 'Gasto',
+                () => Navigator.pop(sheetContext, 'expense')),
+            _moreAction(Icons.south_west, 'Ingreso',
+                () => Navigator.pop(sheetContext, 'income')),
+            _moreAction(Icons.swap_horiz, 'Transferencia propia',
+                () => Navigator.pop(sheetContext, 'transfer')),
+            _moreAction(Icons.savings_outlined, 'Aporte a meta',
+                () => Navigator.pop(sheetContext, 'goal')),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'expense':
+      case 'income':
+        await _openMovement(income: action == 'income');
+      case 'transfer':
+        await _openScreen(const TransferScreen());
+      case 'goal':
+        await _quickContribution(provider);
+    }
+  }
+
+  Future<void> _quickContribution(FinanceProvider provider) async {
+    final availableGoals = provider.db.records('goal');
+    final goal = await showModalBottomSheet<Map<String, Object?>>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: FutureBuilder<List<Map<String, Object?>>>(
+          future: availableGoals,
+          builder: (_, snapshot) {
+            final goals = snapshot.data;
+            if (goals == null) {
+              return ListTile(
+                title: snapshot.hasError
+                    ? const Text('No se pudieron consultar tus metas.')
+                    : const Center(child: CircularProgressIndicator()),
+              );
+            }
+            return ListView(
+              shrinkWrap: true,
+              children: [
+                if (goals.isEmpty)
+                  const ListTile(
+                      title: Text('Crea una meta para registrar un aporte.')),
+                for (final item in goals)
+                  ListTile(
+                    leading: const Icon(Icons.flag_outlined),
+                    title: Text((item['data'] as Map)['name'] as String),
+                    onTap: () => Navigator.pop(sheetContext, item),
+                  ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+    if (!mounted || goal == null) return;
+    await _openScreen(GoalDetailScreen(
+      goal: goal,
+      startContribution: true,
+      onGoalChanged: (_) =>
+          setState(() => _dashboardData = _loadDashboardData(provider)),
+    ));
   }
 
   Future<void> _export(String format, List<Movement> items) async {
@@ -381,6 +636,11 @@ class _HomeScreenState extends State<HomeScreen> {
     final previousIncome = provider.total(previousItems, true);
     final previousExpense = provider.total(previousItems, false) +
         _transferFees(provider, _previousRange(_activeRange()));
+    final pending = context.select<BankInboxController, int>(
+      (inbox) => inbox.reviews
+          .where((item) => item.status == BankReviewStatus.pending)
+          .length,
+    );
     final categories = <String, int>{};
     for (final movement in items.where((movement) => !movement.income)) {
       categories.update(
@@ -414,75 +674,169 @@ class _HomeScreenState extends State<HomeScreen> {
         if (provider.syncError != null) _syncWarning(provider),
         _periodControls(),
         _periodSummary(income, expense),
-        _periodComparison(
-          income,
-          expense,
-          previousIncome,
-          previousExpense,
-        ),
-        _accountsOverview(provider),
-        _financialHighlights(provider),
-        _goalsPreview(),
-        const SizedBox(height: 8),
-        Text('Accesos rápidos', style: Theme.of(context).textTheme.titleMedium),
-        const SizedBox(height: 8),
-        Row(
+        for (final section in _dashboardOrder)
+          if (!_dashboardHidden.contains(section))
+            KeyedSubtree(
+                key: ValueKey(section),
+                child: switch (section) {
+                  'comparison' => _periodComparison(
+                      income, expense, previousIncome, previousExpense),
+                  'pending' when pending > 0 => Card(
+                      child: ListTile(
+                        leading: const Icon(Icons.inbox_outlined),
+                        title: Text(pending == 1
+                            ? '1 movimiento por revisar'
+                            : '$pending movimientos por revisar'),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => _openScreen(const BankInboxScreen()),
+                      ),
+                    ),
+                  'timeline'
+                      when !hideBalances && (income > 0 || expense > 0) =>
+                    _cashTimeline(provider, items),
+                  'accounts' => _accountsOverview(provider),
+                  'planning' => _financialHighlights(provider),
+                  'goals' => _goalsPreview(),
+                  'quick' => _dashboardSection('Accesos rápidos', [
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: () => _openMovement(income: true),
+                            icon: const Icon(Icons.add_circle_outline),
+                            label: const Text('Registrar ingreso'),
+                          ),
+                          FilledButton.icon(
+                            onPressed: () => _openMovement(),
+                            icon: const Icon(Icons.remove_circle_outline),
+                            label: const Text('Registrar gasto'),
+                          ),
+                        ],
+                      ),
+                    ]),
+                  'categories' => _dashboardSection('Gastos por categoría', [
+                      if (categories.isEmpty)
+                        const Text('Aún no hay gastos en este período.'),
+                      for (final category in categories.entries)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 6),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                  '${category.key}: ${_moneyLabel(category.value)}'),
+                              LinearProgressIndicator(
+                                value:
+                                    expense == 0 ? 0 : category.value / expense,
+                                color: Theme.of(context).colorScheme.error,
+                              ),
+                            ],
+                          ),
+                        ),
+                    ]),
+                  'recent' => _dashboardSection('Movimientos recientes', [
+                      if (items.isEmpty)
+                        const Text('No hay movimientos en este período.'),
+                      for (final movement in items.take(5))
+                        _movementTile(provider, movement),
+                      if (items.length > 5)
+                        TextButton(
+                          onPressed: () => setState(() => selectedTab = 1),
+                          child: const Text('Ver todos los movimientos'),
+                        ),
+                    ]),
+                  _ => const SizedBox.shrink(),
+                }),
+      ],
+    );
+  }
+
+  Widget _dashboardSection(String title, List<Widget> children) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Expanded(
-              child: OutlinedButton.icon(
-                onPressed: () => _openMovement(income: true),
-                icon: const Icon(Icons.add_circle_outline),
-                label: const Text('Registrar ingreso'),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: FilledButton.icon(
-                onPressed: () => _openMovement(),
-                icon: const Icon(Icons.remove_circle_outline),
-                label: const Text('Registrar gasto'),
-              ),
-            ),
+            Text(title, style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 8),
+            ...children,
           ],
         ),
-        const SizedBox(height: 16),
-        const SizedBox(height: 12),
-        Text('Gastos por categoría',
-            style: Theme.of(context).textTheme.titleMedium),
-        if (categories.isEmpty)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 12),
-            child: Text('Aún no hay gastos en este período.'),
-          ),
-        for (final category in categories.entries)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 6),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('${category.key}: ${_moneyLabel(category.value)}'),
-                LinearProgressIndicator(
-                  value: expense == 0 ? 0 : category.value / expense,
-                  color: Theme.of(context).colorScheme.error,
+      );
+
+  Widget _cashTimeline(FinanceProvider provider, List<Movement> items) {
+    final range = _activeRange();
+    final totalDays =
+        DateTime.utc(range.end.year, range.end.month, range.end.day)
+                .difference(DateTime.utc(
+                    range.start.year, range.start.month, range.start.day))
+                .inDays +
+            1;
+    final bucketDays = (totalDays / 6).ceil();
+    final start = range.start;
+    final buckets = <({String label, int income, int expense})>[];
+    var peak = 1;
+    for (var offset = 0; offset < totalDays; offset += bucketDays) {
+      final from = DateTime(start.year, start.month, start.day + offset);
+      final to = DateTime(start.year, start.month,
+          start.day + (offset + bucketDays - 1).clamp(0, totalDays - 1));
+      final within = items.where(
+        (item) => !item.date.isBefore(from) && !item.date.isAfter(to),
+      );
+      final incoming = within
+          .where((item) => item.income)
+          .fold(0, (sum, item) => sum + item.amount);
+      final outgoing = within
+              .where((item) => !item.income)
+              .fold(0, (sum, item) => sum + item.amount) +
+          _transferFees(provider, DateTimeRange(start: from, end: to));
+      for (final value in [incoming, outgoing]) {
+        if (value > peak) peak = value;
+      }
+      final label = '${from.day}/${from.month}'
+          '${from == to ? '' : ' – ${to.day}/${to.month}'}';
+      buckets.add((label: label, income: incoming, expense: outgoing));
+    }
+    final theme = Theme.of(context);
+    final colors = theme.extension<AppSemanticColors>()!;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text('Evolución del flujo', style: theme.textTheme.titleMedium),
+            const SizedBox(height: 8),
+            for (final bucket in buckets)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(bucket.label, style: theme.textTheme.labelLarge),
+                    Text(
+                        'Ingresos ${money(bucket.income)} · Gastos ${money(bucket.expense)}',
+                        style: theme.textTheme.bodySmall),
+                    const SizedBox(height: 4),
+                    ExcludeSemantics(
+                      child: Column(
+                        children: [
+                          LinearProgressIndicator(
+                              value: bucket.income / peak,
+                              color: colors.income),
+                          const SizedBox(height: 3),
+                          LinearProgressIndicator(
+                              value: bucket.expense / peak,
+                              color: colors.expense),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
-              ],
-            ),
-          ),
-        const SizedBox(height: 12),
-        Text('Movimientos recientes',
-            style: Theme.of(context).textTheme.titleMedium),
-        if (items.isEmpty)
-          const Padding(
-            padding: EdgeInsets.all(16),
-            child: Text('No hay movimientos en este período.'),
-          ),
-        for (final movement in items.take(5)) _movementTile(provider, movement),
-        if (items.length > 5)
-          TextButton(
-            onPressed: () => setState(() => selectedTab = 1),
-            child: const Text('Ver todos los movimientos'),
-          ),
-      ],
+              ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -718,7 +1072,8 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ),
                       TextButton(
-                        onPressed: () => setState(() => selectedTab = 2),
+                        onPressed: () =>
+                            _openScreen(const FinanceModulesScreen()),
                         child: const Text('Ver'),
                       ),
                     ],
@@ -837,26 +1192,18 @@ class _HomeScreenState extends State<HomeScreen> {
               periodType == 'custom' ? customRange?.start ?? anchor : anchor;
           final budgets = records['budget'] ?? [];
           final budgetRows = <Widget>[];
-          for (final budget in budgets.take(3)) {
+          for (final budget in budgets) {
             final data = Map<String, Object?>.from(budget['data'] as Map);
-            final startsOn =
-                DateTime.tryParse(data['startsOn'] as String? ?? '');
-            if (startsOn == null || startsOn.isAfter(budgetDate)) continue;
-            final range = data['period'] == 'fortnightly'
-                ? DashboardPeriod.fortnight(budgetDate)
-                : DateTimeRange(
-                    start: DateTime(budgetDate.year, budgetDate.month),
-                    end: DateTime(budgetDate.year, budgetDate.month + 1, 0),
-                  );
-            final category = data['category'] as String? ?? '';
-            final used = provider.movements
-                .where((movement) =>
-                    !movement.income &&
-                    !movement.date.isBefore(range.start) &&
-                    !movement.date.isAfter(range.end) &&
-                    !movement.date.isBefore(startsOn) &&
-                    (category.isEmpty || movement.category == category))
-                .fold<int>(0, (sum, movement) => sum + movement.amount);
+            final range = BudgetPeriod.range(data, budgetDate);
+            if (range == null || !BudgetPeriod.contains(range, budgetDate)) {
+              continue;
+            }
+            final used = BudgetPeriod.spent(
+              range,
+              category: data['category'] as String? ?? '',
+              movements: provider.movements,
+              transfers: provider.transfers,
+            );
             final amount = (data['amount'] as num?)?.toInt() ?? 0;
             budgetRows.add(
               ListTile(
@@ -875,6 +1222,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
             );
+            if (budgetRows.length == 3) break;
           }
           final payments = _upcomingPayments(records);
           if (debtTotal == 0 && budgetRows.isEmpty && payments.isEmpty) {
@@ -1008,7 +1356,10 @@ class _HomeScreenState extends State<HomeScreen> {
                             style: Theme.of(context).textTheme.titleMedium),
                       ),
                       TextButton(
-                        onPressed: () => setState(() => selectedTab = 2),
+                        onPressed: () => setState(() {
+                          _openedGoals = true;
+                          selectedTab = 3;
+                        }),
                         child: const Text('Ver'),
                       ),
                     ],
@@ -1068,24 +1419,60 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _history(FinanceProvider provider, List<Movement> items) => ListView(
-        key: const ValueKey('history'),
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
-        children: [
-          if (provider.syncing) _syncProgress(),
-          if (provider.syncError != null) _syncWarning(provider),
-          _periodControls(),
-          const SizedBox(height: 12),
-          Text('Historial de movimientos',
-              style: Theme.of(context).textTheme.titleLarge),
-          if (items.isEmpty)
-            const Padding(
-              padding: EdgeInsets.all(16),
-              child: Text('No hay movimientos en este período.'),
-            ),
-          for (final movement in items) _movementTile(provider, movement),
-        ],
-      );
+  Widget _history(FinanceProvider provider, List<Movement> items) {
+    final query = LocalCategorizer.normalize(_movementQuery);
+    final filtered = items.where((item) {
+      if (_movementIncome != null && _movementIncome != item.income)
+        return false;
+      return query.isEmpty ||
+          LocalCategorizer.normalize(
+            '${item.title} ${item.category} ${item.description} ${item.reason}',
+          ).contains(query);
+    }).toList();
+    final header = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (provider.syncing) _syncProgress(),
+        if (provider.syncError != null) _syncWarning(provider),
+        _periodControls(),
+        const SizedBox(height: 12),
+        TextField(
+          decoration: const InputDecoration(
+            labelText: 'Buscar movimientos',
+            prefixIcon: Icon(Icons.search),
+          ),
+          onChanged: (value) => setState(() => _movementQuery = value),
+        ),
+        Wrap(
+          spacing: 8,
+          children: [
+            for (final (label, income) in <(String, bool?)>[
+              ('Todos', null),
+              ('Ingresos', true),
+              ('Gastos', false),
+            ])
+              ChoiceChip(
+                label: Text(label),
+                selected: _movementIncome == income,
+                onSelected: (_) => setState(() => _movementIncome = income),
+              ),
+          ],
+        ),
+        if (filtered.isEmpty)
+          const Padding(
+            padding: EdgeInsets.all(16),
+            child: Text('No hay movimientos para esta búsqueda y período.'),
+          ),
+      ],
+    );
+    return ListView.builder(
+      key: const ValueKey('history'),
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
+      itemCount: filtered.length + 1,
+      itemBuilder: (_, index) =>
+          index == 0 ? header : _movementTile(provider, filtered[index - 1]),
+    );
+  }
 
   Widget _syncWarning(FinanceProvider provider) => Card(
         color: Theme.of(context).colorScheme.errorContainer,

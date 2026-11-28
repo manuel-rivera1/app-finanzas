@@ -4,8 +4,10 @@ import mongoose from 'mongoose';
 import Movement from '../models/Movement.js';
 import MovementConflict from '../models/MovementConflict.js';
 import FinanceItem from '../models/FinanceItem.js';
+import { isOpaqueId } from '../validation.js';
 
 const router = Router();
+const csvClientId = /^csv_[A-Za-z0-9_-]{43}_[0-9]{1,4}$/;
 const valid = body =>
   body &&
   typeof body.title === 'string' &&
@@ -16,6 +18,9 @@ const valid = body =>
   body.category.length <= 80 &&
   (body.description === undefined ||
     (typeof body.description === 'string' && body.description.length <= 500)) &&
+  (body.contactId == null || isOpaqueId(body.contactId)) &&
+  (body.reason === undefined ||
+    (typeof body.reason === 'string' && body.reason.length <= 120)) &&
   Number.isSafeInteger(body.amount) &&
   typeof body.income === 'boolean' &&
   typeof body.date === 'string' &&
@@ -32,6 +37,8 @@ const fields = ({
   date,
   accountId = null,
   cardId = null,
+  contactId,
+  reason,
 }) => ({
   title,
   category,
@@ -41,6 +48,8 @@ const fields = ({
   date,
   accountId,
   cardId,
+  ...(contactId === undefined ? {} : { contactId }),
+  ...(reason === undefined ? {} : { reason: reason.trim() }),
 });
 
 function conflictFields(movement) {
@@ -119,6 +128,12 @@ function conflictResponse(movement, resolution) {
   };
 }
 
+function creationReplay(movement, isCsvImport) {
+  return isCsvImport
+    ? { ...movement.toObject(), _importAlreadyExists: true }
+    : movement;
+}
+
 async function updateExisting(movement, body, userId, retries = 0) {
   const incomingAt = readClientUpdatedAt(body.clientUpdatedAt);
   if (!incomingAt) {
@@ -131,7 +146,11 @@ async function updateExisting(movement, body, userId, retries = 0) {
   ) {
     return { status: 400, body: { error: 'Versión base inválida' } };
   }
-  const incoming = fields(body);
+  const incoming = fields({
+    contactId: movement.contactId,
+    reason: movement.reason,
+    ...body,
+  });
 
   if (movement.deletedAt) {
     await archiveConflict(userId, movement.id, incomingAt, incoming);
@@ -246,10 +265,11 @@ router.post('/', async (req, res) => {
     clientId: body.clientId,
     clientUpdatedAt,
   };
+  const isCsvImport = csvClientId.test(document.clientId ?? '');
   if (document.clientId) {
     const existing = await Movement.findOne({ userId, clientId: document.clientId });
     if (existing) {
-      if (clientUpdatedAt > existing.clientUpdatedAt && !existing.deletedAt) {
+      if (!isCsvImport && clientUpdatedAt > existing.clientUpdatedAt && !existing.deletedAt) {
         const result = await updateExisting(
           existing,
           { ...body, baseVersion: existing.version },
@@ -257,7 +277,7 @@ router.post('/', async (req, res) => {
         );
         return res.status(result.status).json(result.body);
       }
-      return res.json(existing);
+      return res.json(creationReplay(existing, isCsvImport));
     }
   }
 
@@ -266,7 +286,7 @@ router.post('/', async (req, res) => {
   } catch (error) {
     if (error.code === 11000 && document.clientId) {
       const existing = await Movement.findOne({ userId, clientId: document.clientId });
-      if (existing) return res.json(existing);
+      if (existing) return res.json(creationReplay(existing, isCsvImport));
     }
     throw error;
   }

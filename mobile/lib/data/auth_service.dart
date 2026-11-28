@@ -25,6 +25,8 @@ class AuthService {
   static const _userIdKey = 'financontrol.userId';
   static const _themeKey = 'financontrol.theme';
   static const _displayNameKey = 'financontrol.displayName';
+  static const _hapticsKey = 'financontrol.haptics';
+  static const _dashboardLayoutKey = 'financontrol.dashboardLayout';
 
   final FlutterSecureStorage _storage;
   Future<String>? _refreshInFlight;
@@ -43,6 +45,19 @@ class AuthService {
   }
 
   Future<String?> readDisplayName() => _storage.read(key: _displayNameKey);
+
+  Future<bool> readHaptics() async =>
+      await _storage.read(key: _hapticsKey) != 'disabled';
+
+  Future<void> saveHaptics(bool enabled) => enabled
+      ? _storage.delete(key: _hapticsKey)
+      : _storage.write(key: _hapticsKey, value: 'disabled');
+
+  Future<String?> readDashboardLayout(String userId) =>
+      _storage.read(key: '$_dashboardLayoutKey.$userId');
+
+  Future<void> saveDashboardLayout(String userId, String layout) =>
+      _storage.write(key: '$_dashboardLayoutKey.$userId', value: layout);
 
   Future<void> saveDisplayName(String? displayName) {
     if (displayName == null || displayName.isEmpty) {

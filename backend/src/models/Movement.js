@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { isOpaqueId } from '../validation.js';
 const schema = new mongoose.Schema({
  userId: {type:mongoose.Schema.Types.ObjectId, ref:'User', required:true, index:true},
  clientId: {type:String, trim:true, maxlength:64},
@@ -7,6 +8,8 @@ const schema = new mongoose.Schema({
  deletedAt: {type:Date, default:null},
  accountId: {type:mongoose.Schema.Types.ObjectId, ref:'FinanceItem', default:null},
  cardId: {type:mongoose.Schema.Types.ObjectId, ref:'FinanceItem', default:null},
+ contactId: {type:String, validate:value => value == null || isOpaqueId(value)},
+ reason: {type:String, trim:true, maxlength:120},
  title: {type:String, required:true, trim:true, maxlength:120},
  category: {type:String, required:true, trim:true, maxlength:80},
  description: {type:String, trim:true, maxlength:500, default:''},

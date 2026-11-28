@@ -11,7 +11,9 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 import '../models/movement.dart';
+import '../models/bank_review.dart';
 import '../models/goal_entry.dart';
+import '../models/goal_milestone.dart';
 import '../models/goal_reservation.dart';
 import '../models/financial_contact.dart';
 import '../models/transfer.dart';
@@ -21,7 +23,13 @@ import 'auth_service.dart';
 import '../utils/goal_ledger.dart';
 import '../utils/goal_reservation_rules.dart';
 import '../utils/local_categorizer.dart';
+import '../utils/movement_csv.dart';
 import '../utils/transfer_balance.dart';
+
+part 'bank_inbox_store.dart';
+part 'classification_store.dart';
+part 'csv_import_store.dart';
+part 'goal_milestones_store.dart';
 
 class FinanceDatabase {
   static const _encryptionKey = 'financontrol.localDataKey';
@@ -37,6 +45,7 @@ class FinanceDatabase {
   final Future<String?> Function()? _accessTokenProvider;
   final Uri? _apiBaseUri;
   late final Future<Database> _database = _openDatabase();
+  Future<SecretKey>? _localKey;
   Future<void>? _syncInFlight;
   DateTime? nextRetryAt;
   String? syncError;
@@ -66,7 +75,7 @@ class FinanceDatabase {
         _databasePath ?? p.join(await getDatabasesPath(), 'financontrol.db');
     return openDatabase(
       path,
-      version: 9,
+      version: 11,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE movements (
@@ -170,6 +179,8 @@ class FinanceDatabase {
             PRIMARY KEY (account_id, local_id)
           )
         ''');
+        await _addDirectorySyncColumns(db);
+        await _createBankReviewTable(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -275,11 +286,20 @@ class FinanceDatabase {
               )
             ''');
         }
+        if (oldVersion < 10) await _addDirectorySyncColumns(db);
+        if (oldVersion < 11) await _createBankReviewTable(db);
       },
     );
   }
 
-  Future<SecretKey> _key() async {
+  Future<SecretKey> _key() => _localKey ??= _loadKey().onError(
+        (Object error, StackTrace stack) {
+          _localKey = null;
+          Error.throwWithStackTrace(error, stack);
+        },
+      );
+
+  Future<SecretKey> _loadKey() async {
     final encryptionKeyProvider = _encryptionKeyProvider;
     if (encryptionKeyProvider != null) {
       return SecretKey(await encryptionKeyProvider());
@@ -340,6 +360,15 @@ class FinanceDatabase {
   Future<void> save(Movement movement) async {
     final accountId = await _requiredAccountId();
     final database = await _database;
+    await database
+        .transaction((txn) => _saveMovement(txn, accountId, movement));
+  }
+
+  Future<void> _saveMovement(
+    DatabaseExecutor database,
+    String accountId,
+    Movement movement,
+  ) async {
     final localId = movement.id ?? _newId();
     final payload = movement.toMap()..['id'] = localId;
     final encrypted = await _encrypt(payload);
@@ -1383,170 +1412,6 @@ class FinanceDatabase {
     return GoalEntry.fromMap(payload);
   }
 
-  Future<List<ClassificationRule>> classificationRules() async {
-    final accountId = await _requiredAccountId();
-    final rows = await (await _database).query(
-      'classification_rules',
-      where: 'account_id = ?',
-      whereArgs: [accountId],
-      orderBy: 'updated_at DESC',
-    );
-    final rules = <ClassificationRule>[];
-    for (final row in rows) {
-      rules.add(ClassificationRule.fromMap(
-        await _decrypt(row['encrypted_payload'] as String),
-      ));
-    }
-    return rules;
-  }
-
-  Future<void> saveClassificationRule(ClassificationRule rule) async {
-    final merchant = rule.merchant.trim();
-    final category = rule.category.trim();
-    if (merchant.isEmpty ||
-        merchant.length > 120 ||
-        category.isEmpty ||
-        category.length > 80) {
-      throw ArgumentError('El comercio o la categoría no son válidos.');
-    }
-    final accountId = await _requiredAccountId();
-    final database = await _database;
-    final rows = await database.query(
-      'classification_rules',
-      columns: ['local_id', 'encrypted_payload'],
-      where: 'account_id = ?',
-      whereArgs: [accountId],
-    );
-    final matchingIds = <String>[];
-    for (final row in rows) {
-      final saved = ClassificationRule.fromMap(
-        await _decrypt(row['encrypted_payload'] as String),
-      );
-      if (LocalCategorizer.normalize(saved.merchant) ==
-          LocalCategorizer.normalize(merchant)) {
-        matchingIds.add(row['local_id'] as String);
-      }
-    }
-    final localId = _newId();
-    await database.transaction((txn) async {
-      for (final matchingId in matchingIds) {
-        await txn.delete(
-          'classification_rules',
-          where: 'account_id = ? AND local_id = ?',
-          whereArgs: [accountId, matchingId],
-        );
-      }
-      await txn.insert('classification_rules', {
-        'account_id': accountId,
-        'local_id': localId,
-        'encrypted_payload': await _encrypt({
-          'merchant': merchant,
-          'category': category,
-          'mode': rule.mode.name,
-        }),
-        'updated_at': DateTime.now().toUtc().toIso8601String(),
-      });
-    });
-  }
-
-  Future<void> removeClassificationRule(String merchant) async {
-    final normalizedMerchant = LocalCategorizer.normalize(merchant);
-    if (normalizedMerchant.isEmpty) return;
-    final accountId = await _requiredAccountId();
-    final database = await _database;
-    final rows = await database.query(
-      'classification_rules',
-      columns: ['local_id', 'encrypted_payload'],
-      where: 'account_id = ?',
-      whereArgs: [accountId],
-    );
-    for (final row in rows) {
-      final saved = ClassificationRule.fromMap(
-        await _decrypt(row['encrypted_payload'] as String),
-      );
-      if (LocalCategorizer.normalize(saved.merchant) == normalizedMerchant) {
-        await database.delete(
-          'classification_rules',
-          where: 'account_id = ? AND local_id = ?',
-          whereArgs: [accountId, row['local_id']],
-        );
-      }
-    }
-  }
-
-  Future<List<FinancialContact>> financialContacts() async {
-    final accountId = await _requiredAccountId();
-    final rows = await (await _database).query(
-      'financial_contacts',
-      where: 'account_id = ?',
-      whereArgs: [accountId],
-      orderBy: 'updated_at DESC',
-    );
-    final contacts = <FinancialContact>[];
-    for (final row in rows) {
-      contacts.add(FinancialContact.fromMap(
-        await _decrypt(row['encrypted_payload'] as String),
-        id: row['local_id'] as String,
-      ));
-    }
-    return contacts;
-  }
-
-  Future<FinancialContact> saveFinancialContact(
-    FinancialContact contact,
-  ) async {
-    final name = contact.name.trim();
-    final alias = contact.alias.trim();
-    final category = contact.category.trim();
-    final note = contact.note.trim();
-    if (name.isEmpty ||
-        name.length > 100 ||
-        alias.length > 80 ||
-        category.length > 80 ||
-        note.length > 300 ||
-        !const {'other', 'nequi', 'bancolombia', 'nu'}
-            .contains(contact.institution)) {
-      throw ArgumentError('Los datos del contacto no son válidos.');
-    }
-    final accountId = await _requiredAccountId();
-    final localId = contact.id ?? _newId();
-    await (await _database).insert(
-      'financial_contacts',
-      {
-        'account_id': accountId,
-        'local_id': localId,
-        'encrypted_payload': await _encrypt({
-          'name': name,
-          'alias': alias,
-          'institution': contact.institution,
-          'category': category,
-          'note': note,
-          'archived': contact.archived,
-        }),
-        'updated_at': DateTime.now().toUtc().toIso8601String(),
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
-    return FinancialContact(
-      id: localId,
-      name: name,
-      alias: alias,
-      institution: contact.institution,
-      category: category,
-      note: note,
-      archived: contact.archived,
-    );
-  }
-
-  Future<void> deleteFinancialContact(String localId) async {
-    final accountId = await _requiredAccountId();
-    await (await _database).delete(
-      'financial_contacts',
-      where: 'account_id = ? AND local_id = ?',
-      whereArgs: [accountId, localId],
-    );
-  }
-
   Future<List<Map<String, Object?>>> records(String type) async {
     try {
       if (!await _isOnline()) {
@@ -1584,17 +1449,27 @@ class FinanceDatabase {
   ) async {
     final accountId = await _requiredAccountId();
     final database = await _database;
-    final encrypted = await _encrypt({'records': records});
-    await database.insert(
-      'finance_records_cache',
-      {
-        'account_id': accountId,
-        'type': type,
-        'encrypted_payload': encrypted,
-        'updated_at': DateTime.now().toUtc().toIso8601String(),
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    Future<void> cache(DatabaseExecutor executor) async {
+      if (type == 'goal') {
+        await this._mergeCachedGoalMilestones(executor, accountId, records);
+      }
+      await executor.insert(
+        'finance_records_cache',
+        {
+          'account_id': accountId,
+          'type': type,
+          'encrypted_payload': await _encrypt({'records': records}),
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+
+    if (type == 'goal') {
+      await database.transaction(cache);
+    } else {
+      await cache(database);
+    }
   }
 
   Future<List<Map<String, Object?>>?> _cachedRecords(String type) async {
@@ -1702,6 +1577,8 @@ class FinanceDatabase {
       await _pullRemoteTransfers();
       await _pullGoalRecords();
       await _pullGoalReservations();
+      final accountId = await _requiredAccountId();
+      await this._syncDirectory(accountId);
       final pending = await (await _database).rawQuery(
         '''SELECT
           (SELECT COUNT(*) FROM movements
@@ -1715,6 +1592,12 @@ class FinanceDatabase {
           +
           (SELECT COUNT(*) FROM goal_reservations
             WHERE account_id = ? AND pending_action IS NOT NULL)
+          +
+          (SELECT COUNT(*) FROM classification_rules
+            WHERE account_id = ? AND mutation_id IS NOT NULL)
+          +
+          (SELECT COUNT(*) FROM financial_contacts
+            WHERE account_id = ? AND mutation_id IS NOT NULL)
           AS count,
           (SELECT COUNT(*) FROM transfers
             WHERE account_id = ? AND pending_action = 'conflict')
@@ -1724,6 +1607,12 @@ class FinanceDatabase {
           +
           (SELECT COUNT(*) FROM goal_reservations
             WHERE account_id = ? AND pending_action = 'conflict')
+          +
+          (SELECT COUNT(*) FROM classification_rules
+            WHERE account_id = ? AND conflict_payload IS NOT NULL)
+          +
+          (SELECT COUNT(*) FROM financial_contacts
+            WHERE account_id = ? AND conflict_payload IS NOT NULL)
           AS conflict_count,
           (SELECT MIN(retry_at) FROM (
             SELECT retry_at FROM movements
@@ -1737,8 +1626,14 @@ class FinanceDatabase {
             UNION ALL
             SELECT retry_at FROM goal_reservations
               WHERE account_id = ? AND pending_action IN ('upsert', 'delete')
+            UNION ALL
+            SELECT retry_at FROM classification_rules
+              WHERE account_id = ? AND mutation_id IS NOT NULL AND conflict_payload IS NULL
+            UNION ALL
+            SELECT retry_at FROM financial_contacts
+              WHERE account_id = ? AND mutation_id IS NOT NULL AND conflict_payload IS NULL
           )) AS retry_at''',
-        List<String>.filled(11, await _requiredAccountId()),
+        List<String>.filled(17, accountId),
       );
       if ((pending.first['count'] as int) > 0) {
         final retryAt = pending.first['retry_at'] as int?;
@@ -1746,7 +1641,7 @@ class FinanceDatabase {
             ? null
             : DateTime.fromMillisecondsSinceEpoch(retryAt);
         syncError = (pending.first['conflict_count'] as int) > 0
-            ? 'Hay cambios financieros en conflicto. Revisa las transferencias o metas para resolverlos.'
+            ? 'Hay cambios en conflicto. Revisa transferencias, metas o contactos y reglas.'
             : 'Hay cambios pendientes. Se conservaron en este dispositivo y se reintentarán automáticamente.';
       } else {
         nextRetryAt = null;
@@ -1838,14 +1733,10 @@ class FinanceDatabase {
             'server_version': remote['version'] as int? ?? 1,
             'encrypted_payload': encrypted,
             'deleted': remoteDeleted ? 1 : 0,
-            if (remoteDeleted ||
-                remote['_conflictResolved'] != null ||
-                row['updated_at'] == updatedPayload['clientUpdatedAt']) ...{
-              'pending_action': null,
-              'attempts': 0,
-              'retry_at': 0,
-              'updated_at': remoteUpdatedAt,
-            },
+            'pending_action': null,
+            'attempts': 0,
+            'retry_at': 0,
+            'updated_at': remoteUpdatedAt,
           },
           where: 'account_id = ? AND local_id = ? AND updated_at = ?',
           whereArgs: [accountId, localId, row['updated_at']],
@@ -2441,14 +2332,25 @@ class FinanceDatabase {
   }
 
   Future<http.Response> _request(
-    Future<http.Response> Function(String token) request,
-  ) async {
+    Future<http.Response> Function(String token) request, {
+    String? accountId,
+  }) async {
+    Future<http.Response> send(String token) async {
+      if (accountId != null && accountId != await _requiredAccountId()) {
+        throw const AuthException('La cuenta activa cambió.');
+      }
+      return request(token);
+    }
+
     var token = await (_accessTokenProvider?.call() ?? _auth.accessToken);
     token ??= await _refreshSession();
-    var response = await request(token);
+    var response = await send(token);
     if (response.statusCode == 401) {
+      if (accountId != null && accountId != await _requiredAccountId()) {
+        throw const AuthException('La cuenta activa cambió.');
+      }
       token = await _refreshSession();
-      response = await request(token);
+      response = await send(token);
       if (response.statusCode == 401) {
         await _onSessionExpired();
         throw const SessionExpiredException('La sesión venció. Inicia sesión.');

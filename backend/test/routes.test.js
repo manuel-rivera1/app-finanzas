@@ -483,6 +483,39 @@ test('goal metadata updates preserve savedAmount owned by the contribution ledge
   }
 });
 
+test('budgets accept legacy and weekly periods and validate custom calendar bounds', async () => {
+  const originalCreate = FinanceItem.create;
+  FinanceItem.create = async document => document;
+  const app = express();
+  app.use(express.json(), requireAuth, financeRoutes);
+  try {
+    await withServer(app, async baseUrl => {
+      const headers = {
+        Authorization: `Bearer ${createAccessToken('507f1f77bcf86cd799439011')}`,
+        'Content-Type': 'application/json',
+      };
+      const input = { name: 'Presupuesto', amount: 1000, startsOn: '2024-02-29' };
+      const postBudget = data => fetch(`${baseUrl}/budget`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ data: { ...input, ...data } }),
+      });
+      for (const period of ['monthly', 'fortnightly', 'weekly']) {
+        assert.equal((await postBudget({ period })).status, 201);
+      }
+      const fixedDay = await postBudget({ period: 'custom', endsOn: input.startsOn });
+      assert.equal(fixedDay.status, 201);
+      assert.equal((await fixedDay.json()).data.endsOn, input.startsOn);
+      assert.equal((await postBudget({ period: 'custom' })).status, 400);
+      assert.equal((await postBudget({ period: 'custom', endsOn: '2024-02-28' })).status, 400);
+      assert.equal((await postBudget({ period: 'custom', endsOn: '2024-02-30' })).status, 400);
+      assert.equal((await postBudget({ period: 'weekly', endsOn: '2024-02-29' })).status, 400);
+    });
+  } finally {
+    FinanceItem.create = originalCreate;
+  }
+});
+
 test('bank account and card metadata is validated without accepting full card numbers', async () => {
   const originalCreate = FinanceItem.create;
   const documents = [];

@@ -1,8 +1,11 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 import 'data/database.dart';
+import 'providers/app_privacy_controller.dart';
 import 'providers/auth_provider.dart';
+import 'providers/bank_inbox_controller.dart';
 import 'providers/finance_provider.dart';
+import 'screens/app_privacy_screen.dart';
 import 'screens/auth_screen.dart';
 import 'screens/home_screen.dart';
 import 'theme/app_theme.dart';
@@ -30,18 +33,38 @@ class FinanControl extends StatelessWidget {
         theme: AppTheme.light(),
         darkTheme: AppTheme.dark(),
         builder: (context, child) {
-          if (!auth.authenticated) return child!;
+          final userEmail = auth.userEmail;
+          if (userEmail == null) return child!;
+          Future<String?> activeAccountId() async {
+            if (auth.userEmail != userEmail) return null;
+            final userId = await auth.service.userId;
+            return auth.userEmail == userEmail ? userId : null;
+          }
+
           return KeyedSubtree(
-            key: ValueKey(auth.userEmail),
-            child: ChangeNotifierProvider(
-              create: (_) {
-                final database = FinanceDatabase(
-                  auth.service,
-                  onSessionExpired: auth.expireSession,
-                );
-                return FinanceProvider(database)..load();
-              },
-              child: child!,
+            key: ValueKey(userEmail),
+            child: MultiProvider(
+              providers: [
+                ChangeNotifierProvider(
+                  create: (_) {
+                    final database = FinanceDatabase(
+                      auth.service,
+                      onSessionExpired: auth.expireSession,
+                      accountIdProvider: activeAccountId,
+                    );
+                    return FinanceProvider(database)..load();
+                  },
+                ),
+                ChangeNotifierProvider(
+                  lazy: false,
+                  create: (context) => BankInboxController(
+                    context.read<FinanceProvider>().db,
+                    activeAccountId,
+                  ),
+                ),
+                ChangeNotifierProvider(create: (_) => AppPrivacyController()),
+              ],
+              child: AppPrivacyGate(child: child!),
             ),
           );
         },

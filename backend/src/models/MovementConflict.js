@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { isOpaqueId } from '../validation.js';
 
 const schema = new mongoose.Schema(
   {
@@ -25,6 +26,8 @@ const schema = new mongoose.Schema(
       date: { type: String, required: true },
       accountId: { type: String, default: null },
       cardId: { type: String, default: null },
+      contactId: { type: String, validate: value => value == null || isOpaqueId(value) },
+      reason: { type: String, trim: true, maxlength: 120 },
     },
   },
   { timestamps: true },

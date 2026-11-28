@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 import 'package:flutter/services.dart';
 
 import '../data/api_config.dart';
+import '../data/database.dart';
 import '../models/transfer.dart';
 import '../models/transfer_conflict.dart';
 import '../models/financial_contact.dart';
@@ -10,10 +13,13 @@ import '../providers/auth_provider.dart';
 import '../providers/finance_provider.dart';
 import '../services/payment_notification_service.dart';
 import '../theme/app_theme.dart';
+import '../utils/budget_period.dart';
 import '../utils/money.dart';
+import '../utils/local_categorizer.dart';
 import '../utils/transfer_balance.dart';
 import 'goal_simulator_dialog.dart';
 import 'goal_detail_screen.dart';
+import 'movement_screen.dart';
 import 'transfer_screen.dart';
 
 class _FieldDefinition {
@@ -36,6 +42,88 @@ class _FieldDefinition {
   });
 }
 
+class _ClassificationRuleDialog extends StatefulWidget {
+  const _ClassificationRuleDialog({required this.rule});
+
+  final ClassificationRule rule;
+
+  @override
+  State<_ClassificationRuleDialog> createState() =>
+      _ClassificationRuleDialogState();
+}
+
+class _ClassificationRuleDialogState extends State<_ClassificationRuleDialog> {
+  final _form = GlobalKey<FormState>();
+  late final _category = TextEditingController(text: widget.rule.category);
+  late var _mode = widget.rule.mode;
+
+  @override
+  void dispose() {
+    _category.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+        title: const Text('Editar regla'),
+        content: SingleChildScrollView(
+          child: Form(
+            key: _form,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextFormField(
+                  controller: _category,
+                  maxLength: 80,
+                  decoration: const InputDecoration(labelText: 'Categoría'),
+                  validator: (value) => value?.trim().isNotEmpty == true
+                      ? null
+                      : 'Ingresa una categoría',
+                ),
+                DropdownButtonFormField<ClassificationRuleMode>(
+                  initialValue: _mode,
+                  items: const [
+                    DropdownMenuItem(
+                      value: ClassificationRuleMode.remember,
+                      child: Text('Recordar'),
+                    ),
+                    DropdownMenuItem(
+                      value: ClassificationRuleMode.alwaysAsk,
+                      child: Text('Preguntar siempre'),
+                    ),
+                  ],
+                  onChanged: (mode) {
+                    if (mode != null) setState(() => _mode = mode);
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (!_form.currentState!.validate()) return;
+              Navigator.pop(
+                  context,
+                  ClassificationRule(
+                    merchant: widget.rule.merchant,
+                    recipientId: widget.rule.recipientId,
+                    reason: widget.rule.reason,
+                    category: _category.text.trim(),
+                    mode: _mode,
+                  ));
+            },
+            child: const Text('Guardar'),
+          ),
+        ],
+      );
+}
+
 int _calculatedAccountBalance(
   Map<String, Object?> record,
   FinanceProvider finance,
@@ -54,7 +142,9 @@ int _calculatedAccountBalance(
 }
 
 class FinanceModulesScreen extends StatefulWidget {
-  const FinanceModulesScreen({super.key});
+  const FinanceModulesScreen({super.key, this.onlyGoals = false});
+
+  final bool onlyGoals;
 
   @override
   State<FinanceModulesScreen> createState() => _FinanceModulesScreenState();
@@ -183,11 +273,17 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
       const _FieldDefinition(
         'period',
         'Período',
-        options: ['monthly', 'fortnightly'],
+        options: ['monthly', 'fortnightly', 'weekly', 'custom'],
         defaultValue: 'monthly',
       ),
-      const _FieldDefinition('category', 'Categoría (opcional)'),
+      const _FieldDefinition(
+        'category',
+        'Categoría (opcional)',
+        optional: true,
+        maxLength: 80,
+      ),
       _FieldDefinition('startsOn', 'Inicio (AAAA-MM-DD)', defaultValue: _today),
+      const _FieldDefinition('endsOn', 'Fin (AAAA-MM-DD)'),
     ],
     'goal': [
       const _FieldDefinition('name', 'Nombre'),
@@ -251,6 +347,8 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
   bool _showArchivedAccounts = false;
   bool _showArchivedContacts = false;
   List<FinancialContact> _contacts = [];
+  List<ClassificationRule> _rules = [];
+  List<ClassificationConflict> _directoryConflicts = [];
   DateTime _calendarDate = DateTime.now();
   final _fare = TextEditingController();
   final _tripsPerDay = TextEditingController();
@@ -278,6 +376,12 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
     });
     try {
       final finance = context.read<FinanceProvider>();
+      if (widget.onlyGoals) {
+        _records['goal'] = await finance.db.records('goal');
+        _warning = finance.db.recordsCacheNotice;
+        return;
+      }
+      await _readDirectory(finance);
       final unavailable = <String>[];
       for (final type in _modules.keys) {
         try {
@@ -286,10 +390,6 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
           _records[type] = [];
           unavailable.add('${_modules[type]}: ${apiErrorMessage(error)}');
         }
-        _contacts = await finance.db.financialContacts();
-      }
-      if (unavailable.length == _modules.length) {
-        throw StateError(unavailable.join('\n'));
       }
       if (unavailable.isNotEmpty) {
         _warning =
@@ -319,9 +419,6 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                 _recurrenceDate(date, data['frequency'] as String, occurrence);
             reminders.add(PaymentReminder(
               id: 'recurring:${record['_id']}:$occurrence',
-              title: data['name'] as String? ?? 'Gasto recurrente',
-              body:
-                  'Pago programado: ${money((data['amount'] as num).toInt())}',
               date: nextDate,
             ));
           }
@@ -334,9 +431,6 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
           reminders.add(
             PaymentReminder(
               id: 'debt:${record['_id']}',
-              title: 'Pago: ${data['name']}',
-              body:
-                  'Saldo pendiente: ${money((data['remainingAmount'] as num).toInt())}',
               date: date,
             ),
           );
@@ -347,10 +441,6 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
         final data = Map<String, Object?>.from(record['data'] as Map);
         if (data['archived'] == true) continue;
         final dueDay = (data['dueDay'] as num).toInt();
-        final used = finance.movements
-            .where((movement) =>
-                movement.cardId == record['_id'] && !movement.income)
-            .fold(0, (sum, movement) => sum + movement.amount);
         for (var monthOffset = 0; monthOffset < 3; monthOffset++) {
           final month = now.month + monthOffset;
           final lastDay = DateTime(now.year, month + 1, 0).day;
@@ -360,8 +450,6 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
             continue;
           reminders.add(PaymentReminder(
             id: 'card:${record['_id']}:${dueDate.year}-${dueDate.month}',
-            title: 'Pago de tarjeta: ${data['name']}',
-            body: 'Consumos registrados: ${money(used)}',
             date: dueDate,
           ));
         }
@@ -377,16 +465,18 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(
-          title: const Text('Finanzas'),
-          actions: [
-            IconButton(
-              tooltip: 'Actualizar',
-              onPressed: _loading ? null : _load,
-              icon: const Icon(Icons.refresh),
-            ),
-          ],
-        ),
+        appBar: widget.onlyGoals
+            ? null
+            : AppBar(
+                title: const Text('Finanzas'),
+                actions: [
+                  IconButton(
+                    tooltip: 'Actualizar',
+                    onPressed: _loading ? null : _load,
+                    icon: const Icon(Icons.refresh),
+                  ),
+                ],
+              ),
         body: _loading
             ? const Center(
                 child: Column(
@@ -418,140 +508,313 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                       ),
                     ),
                   )
-                : DefaultTabController(
-                    length: _modules.length + 4,
-                    child: Column(
-                      children: [
-                        if (_warning != null)
-                          MaterialBanner(
-                            content: Text(_warning!),
-                            actions: const [SizedBox.shrink()],
-                          ),
-                        if (_notificationsAllowed == false)
-                          const MaterialBanner(
-                            content: Text(
-                              'Activa las notificaciones para recibir recordatorios de pagos.',
+                : widget.onlyGoals
+                    ? Column(
+                        children: [
+                          if (_warning != null)
+                            Padding(
+                              padding: const EdgeInsets.all(16),
+                              child: Text(_warning!),
                             ),
-                            actions: [SizedBox.shrink()],
-                          ),
-                        TabBar(
-                          isScrollable: true,
-                          tabs: _modules.values
-                              .map((label) => Tab(text: label))
-                              .toList()
-                            ..addAll(const [
-                              Tab(text: 'Calendario'),
-                              Tab(text: 'Transporte'),
-                              Tab(text: 'Transferencias'),
-                              Tab(text: 'Contactos'),
-                            ]),
+                          Expanded(child: _moduleTab('goal')),
+                        ],
+                      )
+                    : DefaultTabController(
+                        length: _modules.length + 4,
+                        child: Column(
+                          children: [
+                            if (_warning != null)
+                              MaterialBanner(
+                                content: Text(_warning!),
+                                actions: const [SizedBox.shrink()],
+                              ),
+                            if (_notificationsAllowed == false)
+                              const MaterialBanner(
+                                content: Text(
+                                  'Activa las notificaciones para recibir recordatorios de pagos.',
+                                ),
+                                actions: [SizedBox.shrink()],
+                              ),
+                            TabBar(
+                              isScrollable: true,
+                              tabs: _modules.values
+                                  .map((label) => Tab(text: label))
+                                  .toList()
+                                ..addAll(const [
+                                  Tab(text: 'Calendario'),
+                                  Tab(text: 'Transporte'),
+                                  Tab(text: 'Transferencias'),
+                                  Tab(text: 'Contactos'),
+                                ]),
+                            ),
+                            Expanded(
+                              child: TabBarView(
+                                children: _modules.entries
+                                    .map((entry) => _moduleTab(entry.key))
+                                    .toList()
+                                  ..addAll([
+                                    _calendarTab(),
+                                    _transportTab(),
+                                    _transferTab(),
+                                    _contactsTab(),
+                                  ]),
+                              ),
+                            ),
+                          ],
                         ),
-                        Expanded(
-                          child: TabBarView(
-                            children: _modules.entries
-                                .map((entry) => _moduleTab(entry.key))
-                                .toList()
-                              ..addAll([
-                                _calendarTab(),
-                                _transportTab(),
-                                _transferTab(),
-                                _contactsTab(),
-                              ]),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+                      ),
       );
 
   Widget _contactsTab() {
     final visible = _contacts
         .where((contact) => contact.archived == _showArchivedContacts)
         .toList();
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
-      children: [
-        const Card(
-          child: ListTile(
-            leading: Icon(Icons.lock_outline),
-            title: Text('Contactos guardados solo en este dispositivo'),
-            subtitle: Text(
-              'No se almacenan cuentas completas ni se deducen motivos de pago. '
-              'La sincronización segura entre dispositivos está pendiente.',
+    return RefreshIndicator(
+      onRefresh: () async {
+        final finance = context.read<FinanceProvider>();
+        await finance.synchronize();
+        await _readDirectory(finance);
+      },
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
+        children: [
+          for (final conflict in _directoryConflicts)
+            ListTile(
+              leading: const Icon(Icons.sync_problem),
+              title: Text(conflict.collection == 'contacts'
+                  ? 'Contacto en conflicto'
+                  : 'Regla en conflicto'),
+              subtitle: Text(_directorySummary(
+                  conflict.collection, conflict.local ?? conflict.remote)),
+              trailing: TextButton(
+                onPressed: () => _reviewDirectoryConflict(conflict),
+                child: const Text('Resolver'),
+              ),
+            ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Mostrar contactos archivados'),
+            value: _showArchivedContacts,
+            onChanged: (value) => setState(() => _showArchivedContacts = value),
+          ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: FilledButton.icon(
+              onPressed: () => _editContact(),
+              icon: const Icon(Icons.person_add_alt_1),
+              label: const Text('Agregar contacto'),
             ),
           ),
-        ),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text('Mostrar contactos archivados'),
-          value: _showArchivedContacts,
-          onChanged: (value) => setState(() => _showArchivedContacts = value),
-        ),
-        Align(
-          alignment: Alignment.centerRight,
-          child: FilledButton.icon(
-            onPressed: () => _editContact(),
-            icon: const Icon(Icons.person_add_alt_1),
-            label: const Text('Agregar contacto'),
-          ),
-        ),
-        if (visible.isEmpty)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 36),
-            child: Text(
-              'Aún no tienes contactos financieros en esta vista.',
-              textAlign: TextAlign.center,
+          if (visible.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 36),
+              child: Text(
+                'Aún no tienes contactos financieros en esta vista.',
+                textAlign: TextAlign.center,
+              ),
             ),
-          ),
-        for (final contact in visible)
-          Card(
-            child: ListTile(
-              leading: CircleAvatar(
-                child: Icon(
-                  contact.institution == 'nequi'
-                      ? Icons.account_balance_wallet_outlined
-                      : contact.institution == 'bancolombia'
-                          ? Icons.account_balance_outlined
-                          : contact.institution == 'nu'
-                              ? Icons.credit_card_outlined
-                              : Icons.person_outline,
+          for (final contact in visible)
+            Card(
+              child: ListTile(
+                leading: CircleAvatar(
+                  child: Icon(
+                    contact.institution == 'nequi'
+                        ? Icons.account_balance_wallet_outlined
+                        : contact.institution == 'bancolombia'
+                            ? Icons.account_balance_outlined
+                            : contact.institution == 'nu'
+                                ? Icons.credit_card_outlined
+                                : Icons.person_outline,
+                  ),
+                ),
+                title:
+                    Text(contact.alias.isEmpty ? contact.name : contact.alias),
+                subtitle: Text([
+                  if (contact.alias.isNotEmpty) contact.name,
+                  _contactInstitutionLabel(contact.institution),
+                  if (contact.category.isNotEmpty) contact.category,
+                  if (contact.note.isNotEmpty) contact.note,
+                ].join(' · ')),
+                trailing: PopupMenuButton<String>(
+                  onSelected: (action) async {
+                    if (action == 'edit') {
+                      await _editContact(contact);
+                    } else if (action == 'history') {
+                      await _showContactHistory(contact);
+                    } else if (action == 'archive') {
+                      await _setContactArchived(contact, !contact.archived);
+                    } else if (action == 'delete') {
+                      await _deleteContact(contact);
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    const PopupMenuItem(
+                      value: 'edit',
+                      child: Text('Editar'),
+                    ),
+                    const PopupMenuItem(
+                      value: 'history',
+                      child: Text('Ver movimientos'),
+                    ),
+                    PopupMenuItem(
+                      value: 'archive',
+                      child: Text(contact.archived ? 'Restaurar' : 'Archivar'),
+                    ),
+                    const PopupMenuItem(
+                      value: 'delete',
+                      child: Text('Eliminar'),
+                    ),
+                  ],
                 ),
               ),
-              title: Text(contact.alias.isEmpty ? contact.name : contact.alias),
-              subtitle: Text([
-                if (contact.alias.isNotEmpty) contact.name,
-                _contactInstitutionLabel(contact.institution),
-                if (contact.category.isNotEmpty) contact.category,
-                if (contact.note.isNotEmpty) contact.note,
-              ].join(' · ')),
-              trailing: PopupMenuButton<String>(
-                onSelected: (action) async {
-                  if (action == 'edit') {
-                    await _editContact(contact);
-                  } else if (action == 'archive') {
-                    await _setContactArchived(contact, !contact.archived);
-                  } else if (action == 'delete') {
-                    await _deleteContact(contact);
-                  }
-                },
-                itemBuilder: (_) => [
-                  const PopupMenuItem(
-                    value: 'edit',
-                    child: Text('Editar'),
-                  ),
-                  PopupMenuItem(
-                    value: 'archive',
-                    child: Text(contact.archived ? 'Restaurar' : 'Archivar'),
-                  ),
-                  const PopupMenuItem(
-                    value: 'delete',
-                    child: Text('Eliminar'),
-                  ),
-                ],
-              ),
             ),
+          ExpansionTile(
+            title: const Text('Reglas de categorización'),
+            subtitle: Text('${_rules.length} guardadas'),
+            children: [
+              for (final rule in _rules)
+                ListTile(
+                  title: Text(_ruleScopeLabel(rule)),
+                  subtitle:
+                      Text('${rule.category} · ${_ruleModeLabel(rule.mode)}'),
+                  trailing: PopupMenuButton<String>(
+                    onSelected: (action) => _manageRule(rule, action),
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(value: 'edit', child: Text('Editar')),
+                      PopupMenuItem(value: 'delete', child: Text('Olvidar')),
+                    ],
+                  ),
+                ),
+            ],
           ),
-      ],
+        ],
+      ),
+    );
+  }
+
+  Future<void> _readDirectory(FinanceProvider finance) async {
+    final contacts = await finance.db.financialContacts();
+    final rules = await finance.db.classificationRules();
+    final conflicts = await finance.db.classificationConflicts();
+    if (!mounted) return;
+    setState(() {
+      _contacts = contacts;
+      _rules = rules;
+      _directoryConflicts = conflicts;
+    });
+  }
+
+  Future<void> _directoryChanged(FinanceProvider finance) async {
+    await _readDirectory(finance);
+    unawaited(finance.synchronize().then((_) async {
+      if (!mounted) return;
+      try {
+        await _readDirectory(finance);
+      } catch (error) {
+        _showDirectoryError(error);
+      }
+    }));
+  }
+
+  String _ruleScopeLabel(ClassificationRule rule) {
+    final recipient =
+        _contacts.where((item) => item.id == rule.recipientId).firstOrNull;
+    return [
+      if (rule.merchant.isNotEmpty) rule.merchant,
+      if (rule.recipientId.isNotEmpty)
+        recipient == null ? 'Contacto no disponible' : recipient.name,
+      if (rule.reason.isNotEmpty) rule.reason,
+    ].join(' · ');
+  }
+
+  String _ruleModeLabel(ClassificationRuleMode mode) =>
+      mode == ClassificationRuleMode.remember
+          ? 'Recordar'
+          : 'Preguntar siempre';
+
+  String _directorySummary(String collection, Map<String, Object?>? data) {
+    if (data == null) return 'Eliminado';
+    if (collection == 'contacts') {
+      final contact = FinancialContact.fromMap(data);
+      return [
+        contact.name,
+        if (contact.alias.isNotEmpty) contact.alias,
+        _contactInstitutionLabel(contact.institution),
+        if (contact.category.isNotEmpty) contact.category,
+        if (contact.note.isNotEmpty) contact.note,
+        if (contact.archived) 'Archivado',
+      ].join(' · ');
+    }
+    final rule = ClassificationRule.fromMap(data);
+    return '${_ruleScopeLabel(rule)} · ${rule.category} · ${_ruleModeLabel(rule.mode)}';
+  }
+
+  Future<void> _reviewDirectoryConflict(ClassificationConflict conflict) async {
+    final finance = context.read<FinanceProvider>();
+    final keepLocal = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Elegir versión'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('En este dispositivo'),
+              Text(_directorySummary(conflict.collection, conflict.local)),
+              const SizedBox(height: 12),
+              const Text('En el servidor'),
+              Text(_directorySummary(conflict.collection, conflict.remote)),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancelar')),
+          TextButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Conservar local')),
+          FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Conservar servidor')),
+        ],
+      ),
+    );
+    if (!mounted || keepLocal == null) return;
+    try {
+      await finance.db
+          .resolveClassificationConflict(conflict, keepLocal: keepLocal);
+      await _directoryChanged(finance);
+    } catch (error) {
+      _showDirectoryError(error);
+    }
+  }
+
+  Future<void> _manageRule(ClassificationRule rule, String action) async {
+    final finance = context.read<FinanceProvider>();
+    try {
+      if (action == 'delete') {
+        await finance.db.forgetClassificationRule(rule);
+      } else {
+        final updated = await showDialog<ClassificationRule>(
+          context: context,
+          builder: (_) => _ClassificationRuleDialog(rule: rule),
+        );
+        if (!mounted || updated == null) return;
+        await finance.db.saveClassificationRule(updated);
+      }
+      await _directoryChanged(finance);
+    } catch (error) {
+      _showDirectoryError(error);
+    }
+  }
+
+  void _showDirectoryError(Object error) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('No se pudo actualizar el directorio: $error')),
     );
   }
 
@@ -561,6 +824,48 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
         'nu' => 'Nu Colombia',
         _ => 'Otra entidad',
       };
+
+  Future<void> _showContactHistory(FinancialContact contact) =>
+      Navigator.of(context).push<void>(MaterialPageRoute(
+        builder: (context) {
+          final movements = context
+              .watch<FinanceProvider>()
+              .movements
+              .where((item) => item.contactId == contact.id)
+              .toList()
+            ..sort((left, right) => right.date.compareTo(left.date));
+          return Scaffold(
+            appBar: AppBar(
+              title: Text(contact.alias.isEmpty ? contact.name : contact.alias),
+            ),
+            body: movements.isEmpty
+                ? const Center(
+                    child: Text('Aún no hay movimientos de este destinatario.'),
+                  )
+                : ListView.builder(
+                    itemCount: movements.length,
+                    itemBuilder: (context, index) {
+                      final item = movements[index];
+                      final date = item.date;
+                      return ListTile(
+                        title: Text(item.title),
+                        subtitle: Text([
+                          '${date.day}/${date.month}/${date.year}',
+                          item.category,
+                          if (item.reason.isNotEmpty) item.reason,
+                        ].join(' · ')),
+                        trailing: Text(
+                            '${item.income ? '+' : '−'}${money(item.amount)}'),
+                        onTap: () => Navigator.of(context).push<void>(
+                          MaterialPageRoute(
+                              builder: (_) => MovementScreen(movement: item)),
+                        ),
+                      );
+                    },
+                  ),
+          );
+        },
+      ));
 
   Future<void> _editContact([FinancialContact? contact]) async {
     final name = TextEditingController(text: contact?.name ?? '');
@@ -681,11 +986,10 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
           ),
         ),
       );
-      if (result == null) return;
+      if (!mounted || result == null) return;
       final finance = context.read<FinanceProvider>();
       await finance.db.saveFinancialContact(result);
-      _contacts = await finance.db.financialContacts();
-      if (mounted) setState(() {});
+      await _directoryChanged(finance);
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -715,8 +1019,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
         note: contact.note,
         archived: archived,
       ));
-      _contacts = await finance.db.financialContacts();
-      if (mounted) setState(() {});
+      await _directoryChanged(finance);
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -731,7 +1034,8 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('Eliminar contacto'),
-        content: Text('¿Eliminar ${contact.name} de este dispositivo?'),
+        content:
+            Text('¿Eliminar ${contact.name} de tus contactos financieros?'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
@@ -744,12 +1048,11 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
         ],
       ),
     );
-    if (confirmed != true) return;
+    if (!mounted || confirmed != true) return;
     try {
       final finance = context.read<FinanceProvider>();
       await finance.db.deleteFinancialContact(contact.id!);
-      _contacts = await finance.db.financialContacts();
-      if (mounted) setState(() {});
+      await _directoryChanged(finance);
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -771,9 +1074,8 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                   leading: Icon(Icons.privacy_tip_outlined),
                   title: Text('Integración bancaria pendiente de validar'),
                   subtitle: Text(
-                    'Los formatos de notificación de Nequi, Mi Bancolombia y '
-                    'Nu no se han probado en un dispositivo real. No se '
-                    'capturan notificaciones ni se crean movimientos automáticamente.',
+                    'La captura experimental se configura en la bandeja bancaria. '
+                    'Cada movimiento requiere revisión manual.',
                   ),
                 ),
               ),
@@ -914,49 +1216,17 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
       if (data['archived'] == true) details.add('Archivada');
     }
     if (type == 'budget') {
-      final startDate = DateTime.parse(data['startsOn'] as String);
-      final now = DateTime.now();
-      final inPeriod = finance.movements.where((movement) {
-        if (movement.income ||
-            movement.date.isBefore(DateTime(
-              startDate.year,
-              startDate.month,
-              startDate.day,
-            ))) {
-          return false;
-        }
-        if (movement.date.year != now.year ||
-            movement.date.month != now.month) {
-          return false;
-        }
-        if (data['period'] == 'fortnightly' &&
-            (movement.date.day <= 15) != (now.day <= 15)) {
-          return false;
-        }
-        final category = data['category'] as String? ?? '';
-        return category.isEmpty || movement.category == category;
-      }).fold(0, (sum, movement) => sum + movement.amount);
-      final category = data['category'] as String? ?? '';
-      final includeTransferFees = category.isEmpty || category == 'Comisiones';
-      final transferFees = includeTransferFees
-          ? finance.transfers.where((transfer) {
-              if (!transfer.isActive ||
-                  transfer.fee == 0 ||
-                  transfer.date.isBefore(DateTime(
-                    startDate.year,
-                    startDate.month,
-                    startDate.day,
-                  )) ||
-                  transfer.date.year != now.year ||
-                  transfer.date.month != now.month) {
-                return false;
-              }
-              return data['period'] != 'fortnightly' ||
-                  (transfer.date.day <= 15) == (now.day <= 15);
-            }).fold(0, (sum, transfer) => sum + transfer.fee)
-          : 0;
+      final range = BudgetPeriod.range(data, DateTime.now());
+      final used = range == null
+          ? 0
+          : BudgetPeriod.spent(
+              range,
+              category: data['category'] as String? ?? '',
+              movements: finance.movements,
+              transfers: finance.transfers,
+            );
       details.add(
-          'Usado: ${money(inPeriod + transferFees)} / ${money((data['amount'] as num).toInt())}');
+          'Usado: ${money(used)} / ${money((data['amount'] as num).toInt())}');
     }
     if (type == 'goal') {
       final saved = (data['savedAmount'] as num).toInt();
@@ -1723,6 +1993,8 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
         : Map<String, Object?>.from(record['data'] as Map);
     final controllers = <String, TextEditingController>{};
     final selections = <String, String>{};
+    bool includesField(_FieldDefinition field) =>
+        field.key != 'endsOn' || selections['period'] == 'custom';
     for (final field in _fields[type]!) {
       final value = previous[field.key]?.toString() ?? field.defaultValue ?? '';
       if (field.options.isNotEmpty) {
@@ -1752,7 +2024,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      for (final field in _fields[type]!)
+                      for (final field in _fields[type]!.where(includesField))
                         if (field.options.isNotEmpty)
                           DropdownButtonFormField<String>(
                             initialValue: selections[field.key],
@@ -1764,7 +2036,10 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                                     child: Text(
                                       field.key == 'institution'
                                           ? _institutionLabel(option)
-                                          : _kindLabel(option),
+                                          : field.key == 'period' ||
+                                                  field.key == 'frequency'
+                                              ? _periodLabel(option)
+                                              : _kindLabel(option),
                                     ),
                                   ),
                                 )
@@ -1793,7 +2068,11 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                               if (field.optional && text.isEmpty) return null;
                               if (field.numeric) {
                                 final parsed = int.tryParse(text);
-                                if (parsed == null || parsed < 0) {
+                                final minimum =
+                                    type == 'budget' && field.key == 'amount'
+                                        ? 1
+                                        : 0;
+                                if (parsed == null || parsed < minimum) {
                                   return 'Ingresa un valor entero válido';
                                 }
                               }
@@ -1813,7 +2092,22 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                               if (field.key == 'category' && text.isEmpty) {
                                 return 'Ingresa una categoría';
                               }
-                              if (field.key == 'startsOn' ||
+                              if (type == 'budget' &&
+                                  (field.key == 'startsOn' ||
+                                      field.key == 'endsOn')) {
+                                final date = BudgetPeriod.parseDate(text);
+                                if (date == null) {
+                                  return 'Ingresa una fecha válida (AAAA-MM-DD)';
+                                }
+                                final start = BudgetPeriod.parseDate(
+                                  controllers['startsOn']?.text.trim(),
+                                );
+                                if (field.key == 'endsOn' &&
+                                    start != null &&
+                                    date.isBefore(start)) {
+                                  return 'El fin debe ser igual o posterior al inicio';
+                                }
+                              } else if (field.key == 'startsOn' ||
                                   field.key == 'nextDate' ||
                                   (field.key == 'verifiedOn' &&
                                       text.isNotEmpty)) {
@@ -1867,7 +2161,8 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                         updateDialog(() => saving = true);
                         try {
                           final data = <String, Object?>{};
-                          for (final field in _fields[type]!) {
+                          for (final field
+                              in _fields[type]!.where(includesField)) {
                             if (field.options.isNotEmpty) {
                               final value = selections[field.key]!;
                               data[field.key] = field.key == 'enabled' ||
@@ -2010,6 +2305,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
         'monthly' => 'Mensual',
         'fortnightly' => 'Quincenal',
         'weekly' => 'Semanal',
+        'custom' => 'Personalizado',
         _ => value,
       };
 

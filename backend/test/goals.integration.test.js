@@ -10,6 +10,7 @@ import Movement from '../src/models/Movement.js';
 import Transfer from '../src/models/Transfer.js';
 import { createAccessToken, requireAuth } from '../src/middleware/auth.js';
 import goalRoutes from '../src/routes/goals.js';
+import financeRoutes from '../src/routes/finance.js';
 
 process.env.JWT_ACCESS_SECRET = 'test-secret-with-at-least-thirty-two-characters';
 
@@ -25,6 +26,7 @@ test(
     });
     const app = express();
     app.use(express.json(), requireAuth, goalRoutes);
+    app.use('/records', financeRoutes);
     const server = await new Promise(resolve => {
       const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
     });
@@ -65,6 +67,43 @@ test(
         });
       const postEntry = (body, headers = ownerHeaders) =>
         postEntryFor(goal.id, body, headers);
+
+      const writeMilestones = (body, headers = ownerHeaders) =>
+        fetch(`${baseUrl}/${goal.id}/milestones`, {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify(body),
+        });
+      const milestones = {
+        version: 0,
+        milestones: [{ label: 'Primer hito', amount: 150000 }],
+      };
+      assert.equal((await writeMilestones(milestones, otherHeaders)).status, 404);
+      assert.equal((await writeMilestones({
+        ...milestones,
+        milestones: [{ label: 'Fuera de rango', amount: 250000 }],
+      })).status, 400);
+      const milestoneResponse = await writeMilestones(milestones);
+      assert.equal(milestoneResponse.status, 200);
+      assert.deepEqual(await milestoneResponse.json(), { ...milestones, version: 1 });
+      assert.equal((await writeMilestones(milestones)).status, 200);
+      assert.equal((await writeMilestones({ ...milestones, milestones: [] })).status, 409);
+
+      const editGoal = data => fetch(`${baseUrl}/records/goal/${goal.id}`, {
+        method: 'PUT',
+        headers: ownerHeaders,
+        body: JSON.stringify({ data }),
+      });
+      const editBody = { ...goal.data, savedAmount: 10, milestones: [], milestoneVersion: 2 };
+      assert.equal((await editGoal({ ...editBody, targetAmount: 50000 })).status, 409);
+      const genericGoalEdit = await editGoal(editBody);
+      assert.equal(genericGoalEdit.status, 200);
+      assert.equal((await genericGoalEdit.json()).data.milestoneVersion, 1);
+      const unchanged = (await FinanceItem.findById(goal.id)).data;
+      assert.equal(unchanged.savedAmount, 100000);
+      assert.deepEqual(unchanged.milestones, milestones.milestones);
+      assert.equal(await GoalEntry.countDocuments({ goalId: goal.id }), 0);
+      assert.equal(await GoalReservation.countDocuments({ goalId: goal.id }), 0);
 
       const contribution = {
         clientId: 'integration-contribution-1',

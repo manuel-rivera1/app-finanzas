@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../data/api_config.dart';
 import '../data/auth_service.dart';
+import '../services/bank_capture_service.dart';
 
 class AuthProvider extends ChangeNotifier {
   final AuthService service;
@@ -24,6 +25,7 @@ class AuthProvider extends ChangeNotifier {
     } catch (exception) {
       error = 'No se pudo restaurar la sesión: $exception';
     } finally {
+      if (userEmail == null) await _suspendBankCapture();
       initializing = false;
       notifyListeners();
     }
@@ -52,14 +54,14 @@ class AuthProvider extends ChangeNotifier {
 
   Future<void> logout() async {
     busy = true;
+    userEmail = null;
+    error = null;
     notifyListeners();
+    await _suspendBankCapture();
     try {
       await service.logout();
-      userEmail = null;
-      error = null;
     } catch (exception) {
       error = 'La sesión local no se pudo cerrar por completo: $exception';
-      userEmail = null;
     } finally {
       try {
         await service.clearLocalPreferences();
@@ -74,12 +76,21 @@ class AuthProvider extends ChangeNotifier {
   }
 
   Future<void> expireSession() async {
+    userEmail = null;
+    await _suspendBankCapture();
     try {
       await service.clearCredentials();
     } finally {
-      userEmail = null;
-      error = 'La sesión venció. Inicia sesión de nuevo.';
+      error ??= 'La sesión venció. Inicia sesión de nuevo.';
       notifyListeners();
+    }
+  }
+
+  Future<void> _suspendBankCapture() async {
+    try {
+      await const BankCaptureService().suspend();
+    } catch (_) {
+      error = 'Desactiva el acceso a notificaciones en los ajustes de Android.';
     }
   }
 

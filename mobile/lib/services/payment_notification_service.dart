@@ -5,14 +5,10 @@ import 'package:timezone/timezone.dart' as tz;
 
 class PaymentReminder {
   final String id;
-  final String title;
-  final String body;
   final DateTime date;
 
   const PaymentReminder({
     required this.id,
-    required this.title,
-    required this.body,
     required this.date,
   });
 }
@@ -24,6 +20,7 @@ class PaymentNotificationService {
     channelDescription: 'Recordatorios de deudas y gastos recurrentes',
     importance: Importance.defaultImportance,
     priority: Priority.defaultPriority,
+    visibility: NotificationVisibility.private,
   );
   static final _plugin = FlutterLocalNotificationsPlugin();
   static Future<bool>? _initialization;
@@ -70,8 +67,8 @@ class PaymentNotificationService {
       if (!date.isAfter(now)) continue;
       await _plugin.zonedSchedule(
         id: _stableId(reminder.id),
-        title: reminder.title,
-        body: reminder.body,
+        title: 'Recordatorio de pago',
+        body: 'Consulta los detalles en FinanControl.',
         scheduledDate: date,
         notificationDetails: const NotificationDetails(android: _channel),
         androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,

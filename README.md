@@ -38,7 +38,7 @@ flutter test
 flutter build apk --release --target-platform android-arm64 --split-per-abi
 ```
 
-La versión ARM64 release `1.0.3+4` se generó y verificó en `mobile\build\app\outputs\flutter-apk\app-arm64-v8a-release.apk` (firma APK v2, paquete `com.financontrol.financontrol`, ABI `arm64-v8a`). La app rechaza HTTP en release y no permite direcciones IP privadas.
+La versión ARM64 release `1.0.4+5` está en `mobile\build\app\outputs\flutter-apk\app-arm64-v8a-release.apk`. Tiene código Android `2005`, paquete `com.financontrol.financontrol`, ABI `arm64-v8a`, firma v2 con el certificado original y tamaño de 21.678.858 bytes. La app rechaza HTTP y direcciones IP privadas en release.
 
 ### Firma y actualizaciones
 
@@ -52,22 +52,34 @@ Para instalar la primera versión, copia el APK al teléfono y ábrelo, habilita
 - SQLite local cifra el contenido financiero con AES-GCM; los tokens y la clave local se guardan en Android Keystore mediante almacenamiento seguro.
 - Ingresos/gastos se registran offline. Una cola durable reintenta con claves idempotentes; el servidor conserva versiones en conflicto y elige una versión activa determinista. Los cambios descartados de la selección activa permanecen en el archivo de conflictos bajo la cuenta del usuario.
 - Las transferencias propias usan un ledger aparte (`/api/transfers`): principal, cuentas de origen/destino y comisión entera en COP. El principal solo mueve valor entre saldos; la comisión reduce el origen y cuenta como gasto. El cliente conserva una cola SQLite cifrada con reintentos, idempotencia por ID local, edición versionada y reversión. Se verificaron validaciones y lógica de saldo con pruebas automatizadas; la persistencia SQLite offline y la interacción no se han probado físicamente.
-- Los registros de finanzas consultados (incluidas las cuentas) se guardan como una copia local cifrada y pueden leerse sin red si ya se sincronizaron. La creación/edición/eliminación offline de esos módulos aún no está implementada; solo los movimientos y transferencias tienen cola de escritura offline.
-- El avance del módulo de metas incorpora `GET/POST /api/goals/:goalId/entries`: cada aporte/retiro se registra como ledger aislado por usuario y, en una transacción MongoDB, actualiza `savedAmount` sin generar un gasto externo. Las ediciones genéricas de la meta ya no pueden sobrescribir ese saldo. La UI, reversión/edición de entradas, cola cifrada offline y validación de transacciones contra Atlas siguen pendientes; la compatibilidad con transacciones requiere MongoDB Atlas en replica set.
-- Categorías, cuentas y efectivo, tarjetas, presupuestos mensuales/quincenales, metas, deudas y gastos recurrentes. El formulario permite asociar movimientos a cuentas y tarjetas.
+- SQLite conserva una copia cifrada de los registros de finanzas consultados. Movimientos, transferencias, aportes/retiros, reservas de metas, contactos y reglas tienen cola de escritura offline. Los demás módulos pueden usar su copia de lectura si ya se consultaron.
+- El ledger de metas registra aportes, retiros, ediciones y reversiones con historial. Cada operación actualiza `savedAmount` en una transacción MongoDB. Las reservas se registran por cuenta y la edición general de metas preserva el saldo del ledger. Las transacciones se probaron en un replica set MongoDB efímero.
+- El detalle de metas muestra ahorro esperado y real e hitos acumulados. La edición de hitos sincroniza con el servidor; la copia consultada se puede leer offline.
+- En un movimiento se pueden seleccionar un contacto y un motivo explícito. Las reglas priorizan destinatario y motivo, destinatario, motivo y comercio. Contactos y reglas sincronizan por usuario mediante `/api/classification/contacts` y `/api/classification/rules`. En Finanzas → Contactos se administran reglas, se consultan los movimientos por contacto y se resuelven conflictos.
+- Categorías, cuentas y efectivo, tarjetas, presupuestos semanales, quincenales, mensuales o de fechas personalizadas, metas, deudas y gastos recurrentes. El formulario permite asociar movimientos a cuentas y tarjetas.
 - En "Mis cuentas" se pueden registrar varias cuentas y tarjetas por entidad, agregar alias y solo los últimos cuatro dígitos, archivarlas y consultar sus movimientos. El saldo calculado se muestra separado del saldo bancario verificado y de su fecha de conciliación.
 - Dashboard por períodos, calendario de pagos, calculadora de transporte, reportes PDF/Excel/CSV y recordatorios locales de pagos.
 - El dashboard permite filtrar por día, semana, quincena, mes, año o rango personalizado; compara el período anterior, muestra cuentas, presupuestos, pagos próximos y metas, e incluye un control para ocultar saldos. La paleta Material 3 usa amarillo cálido con superficies neutras en modo claro y oscuro.
 - El tema visual centraliza paleta, estilos de componentes y colores semánticos; la pantalla de acceso, el icono vectorial y el splash usan la identidad amarilla/negra. La tipografía local, el rediseño completo de pantallas y la validación visual en emulador/dispositivo siguen pendientes.
 - El simulador de metas calcula progreso, aportes diarios/semanales/quincenales/mensuales y una fecha estimada a partir del ahorro actual. La estimación usa el flujo neto de los últimos tres meses completos cuando hay movimientos registrados; simular no reserva dinero ni crea movimientos.
+- La navegación ofrece Inicio, Movimientos, Crear, Metas y Más. En Más se puede abrir la bandeja bancaria, configurar el bloqueo de Android, importar movimientos CSV con vista previa o exportar informes. La importación admite el formato CSV de FinanControl, UTF-8, hasta 2 MiB y 2.500 filas, y detecta la reimportación del mismo archivo. Las filas idénticas dentro de un archivo se conservan como movimientos separados.
+- En Más → Personalizar Inicio se pueden ocultar y reordenar secciones. La preferencia se guarda localmente por cuenta.
 - Los ingresos, saldos, límites, categorías, fechas y demás valores se ingresan por usuario. El código no establece salarios, pensiones ni gastos personales.
 
 ## Integración bancaria Android
 
-Se identificaron en las fichas oficiales de Google Play los paquetes de Nequi (`com.nequi.MobileApp`), Mi Bancolombia (`co.com.bancolombia.personas.superapp`) y Nu (`com.nu.production`). La identificación del paquete no significa que las notificaciones sean compatibles: la captura automática permanece desactivada porque no se han probado formatos reales ni parsers de cada entidad en un teléfono. No se solicitan permisos de acceso a notificaciones y no se guardan ni transmiten textos de notificaciones. Para habilitarla de forma segura primero se requiere validar muestras reales redactadas y probar los casos de autenticación, movimientos, duplicados y revocación del permiso en Android. Esta versión no implementa todavía la captura nativa ni la bandeja de revisión automática.
+Más → Bandeja bancaria permite activar la captura experimental por entidad después de conceder acceso a notificaciones en Android. Los parsers para Nequi, Mi Bancolombia y Nu tienen pruebas con muestras sintéticas. La compatibilidad queda pendiente de validación con notificaciones reales y autorizadas en teléfono.
+
+El servicio analiza en memoria solo los paquetes admitidos y guarda, cifrados y en el dispositivo, un identificador de deduplicación, entidad, monto, dirección y fecha. La bandeja permite editar, confirmar, ignorar y vincular con un movimiento existente. Solo una confirmación crea un movimiento, que se sincroniza por el flujo habitual. La captura original y sus estados de revisión permanecen en el dispositivo.
+
+La allowlist usa los paquetes `com.nequi.MobileApp`, `co.com.bancolombia.personas.superapp` y `com.nu.production`.
+
+Más → Privacidad permite proteger el contenido de la vista de recientes y las capturas de pantalla, o exigir al abrir la app y al volver de segundo plano la credencial del dispositivo o biometría fuerte en versiones de Android compatibles.
+
+Los recordatorios programados muestran un aviso genérico. Al refrescar su programación desde Finanzas se reemplazan los que se hayan creado con una versión anterior.
 
 Los movimientos antiguos sin `userId` se conservan en Atlas, pero no se muestran a ninguna cuenta nueva. No se migran sin respaldo validado y autorización explícita del propietario.
 
 ## Seguimiento de alcance
 
-Consulta [`TASKS.md`](./TASKS.md) para el estado auditado de los requisitos, las funciones verificadas y el trabajo pendiente. En particular, los módulos financieros distintos de movimientos todavía requieren caché y sincronización offline; no se deben interpretar sus formularios actuales como soporte offline.
+Consulta [`TASKS.md`](./TASKS.md) para las pruebas ejecutadas, el trabajo pendiente y las validaciones que requieren Android físico.

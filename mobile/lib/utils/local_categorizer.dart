@@ -11,24 +11,46 @@ enum ClassificationSource {
 
 class ClassificationRule {
   const ClassificationRule({
-    required this.merchant,
+    this.merchant = '',
+    this.recipientId = '',
+    this.reason = '',
     required this.category,
     required this.mode,
   });
 
   final String merchant;
+  final String recipientId;
+  final String reason;
   final String category;
   final ClassificationRuleMode mode;
 
+  List<String> get scope => [
+        LocalCategorizer.normalize(merchant),
+        recipientId,
+        LocalCategorizer.normalize(reason),
+      ];
+
+  bool sameScope(ClassificationRule other) {
+    final [merchant, recipient, reason] = scope;
+    final [otherMerchant, otherRecipient, otherReason] = other.scope;
+    return merchant == otherMerchant &&
+        recipient == otherRecipient &&
+        reason == otherReason;
+  }
+
   Map<String, Object?> toMap() => {
         'merchant': merchant,
+        'recipientId': recipientId,
+        'reason': reason,
         'category': category,
         'mode': mode.name,
       };
 
   factory ClassificationRule.fromMap(Map<String, Object?> map) =>
       ClassificationRule(
-        merchant: map['merchant'] as String,
+        merchant: map['merchant'] as String? ?? '',
+        recipientId: map['recipientId'] as String? ?? '',
+        reason: map['reason'] as String? ?? '',
         category: map['category'] as String,
         mode: ClassificationRuleMode.values.firstWhere(
           (mode) => mode.name == map['mode'],
@@ -41,11 +63,13 @@ class ClassificationSuggestion {
     required this.category,
     required this.source,
     required this.requiresConfirmation,
+    this.rule,
   });
 
   final String category;
   final ClassificationSource source;
   final bool requiresConfirmation;
+  final ClassificationRule? rule;
 }
 
 class LocalCategorizer {
@@ -100,21 +124,43 @@ class LocalCategorizer {
   static ClassificationSuggestion? suggest({
     required String merchant,
     String description = '',
+    String? recipientId,
+    String reason = '',
     Iterable<ClassificationRule> rules = const [],
     Iterable<FinancialContact> contacts = const [],
   }) {
     final normalizedMerchant = normalize(merchant);
-    if (normalizedMerchant.isEmpty) return null;
-
+    final normalizedReason = normalize(reason);
+    ClassificationRule? matchingRule;
+    var priority = 0;
     for (final rule in rules) {
-      if (normalize(rule.merchant) != normalizedMerchant) continue;
-      final remembered = rule.mode == ClassificationRuleMode.remember;
+      final [ruleMerchant, ruleRecipient, ruleReason] = rule.scope;
+      if (ruleRecipient.isNotEmpty && ruleRecipient != recipientId) continue;
+      if (ruleReason.isNotEmpty && ruleReason != normalizedReason) continue;
+      if (ruleMerchant.isNotEmpty && ruleMerchant != normalizedMerchant) {
+        continue;
+      }
+      final rank = ruleRecipient.isNotEmpty
+          ? (ruleReason.isNotEmpty ? 4 : 3)
+          : ruleReason.isNotEmpty
+              ? 2
+              : ruleMerchant.isNotEmpty
+                  ? 1
+                  : 0;
+      if (rank > priority) {
+        priority = rank;
+        matchingRule = rule;
+      }
+    }
+    if (matchingRule != null) {
+      final remembered = matchingRule.mode == ClassificationRuleMode.remember;
       return ClassificationSuggestion(
-        category: rule.category,
+        category: matchingRule.category,
         source: remembered
             ? ClassificationSource.rememberedRule
             : ClassificationSource.askRule,
         requiresConfirmation: !remembered,
+        rule: matchingRule,
       );
     }
 
@@ -122,8 +168,11 @@ class LocalCategorizer {
       if (contact.archived || contact.category.trim().isEmpty) continue;
       final name = normalize(contact.name);
       final alias = normalize(contact.alias);
-      if (normalizedMerchant == name ||
-          (alias.isNotEmpty && normalizedMerchant == alias)) {
+      final matches = recipientId == null
+          ? normalizedMerchant.isNotEmpty &&
+              (normalizedMerchant == name || normalizedMerchant == alias)
+          : recipientId == contact.id;
+      if (matches) {
         return ClassificationSuggestion(
           category: contact.category,
           source: ClassificationSource.financialContact,
@@ -132,6 +181,7 @@ class LocalCategorizer {
       }
     }
 
+    if (normalizedMerchant.isEmpty) return null;
     final searchable = ' $normalizedMerchant ${normalize(description)} ';
     for (final entry in _colombianMerchants.entries) {
       if (searchable.contains(' ${entry.key} ')) {

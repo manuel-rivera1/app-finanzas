@@ -67,4 +67,59 @@ void main() {
     expect(suggestion?.source, ClassificationSource.financialContact);
     expect(suggestion?.requiresConfirmation, isTrue);
   });
+  test('matches an explicit contact ID and exact normalized reason', () {
+    const rules = [
+      ClassificationRule(
+        recipientId: 'contact-1',
+        category: 'Ahorro',
+        mode: ClassificationRuleMode.remember,
+      ),
+      ClassificationRule(
+        recipientId: 'contact-1',
+        reason: 'Arriendo mensual',
+        category: 'Vivienda',
+        mode: ClassificationRuleMode.alwaysAsk,
+      ),
+      ClassificationRule(
+        reason: 'Arriendo mensual',
+        category: 'Hogar',
+        mode: ClassificationRuleMode.remember,
+      ),
+    ];
+    final combined = LocalCategorizer.suggest(
+      merchant: 'Transferencia',
+      recipientId: 'contact-1',
+      reason: 'ARRIÉNDO  mensual',
+      rules: rules,
+    );
+    expect(combined?.category, 'Vivienda');
+    expect(combined?.requiresConfirmation, isTrue);
+    expect(
+      LocalCategorizer.suggest(
+        merchant: 'Transferencia',
+        description: 'Arriendo mensual',
+        recipientId: 'contact-1',
+        rules: rules,
+      )?.category,
+      'Ahorro',
+    );
+    expect(
+      LocalCategorizer.suggest(
+        merchant: 'Transferencia',
+        recipientId: 'contact-2',
+        reason: 'Arriendo mensual',
+        rules: rules,
+      )?.category,
+      'Hogar',
+    );
+    expect(
+      LocalCategorizer.suggest(
+        merchant: 'Transferencia',
+        description: 'Arriendo mensual',
+        reason: 'Anticipo de arriendo mensual',
+        rules: rules,
+      ),
+      isNull,
+    );
+  });
 }
