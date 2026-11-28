@@ -3,11 +3,13 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 import '../models/movement.dart';
+import '../models/transfer.dart';
 import '../providers/auth_provider.dart';
 import '../providers/finance_provider.dart';
 import '../services/report_service.dart';
 import '../utils/dashboard_period.dart';
 import '../utils/money.dart';
+import '../utils/transfer_balance.dart';
 import 'finance_modules_screen.dart';
 import 'movement_screen.dart';
 
@@ -100,7 +102,8 @@ class _HomeScreenState extends State<HomeScreen> {
     final range = _activeRange();
     final items = _itemsInRange(provider.movements, range);
     final income = provider.total(items, true);
-    final expense = provider.total(items, false);
+    final expense =
+        provider.total(items, false) + _transferFees(provider, range);
     final previousItems = _itemsInRange(
       provider.movements,
       _previousRange(range),
@@ -376,13 +379,22 @@ class _HomeScreenState extends State<HomeScreen> {
     String? displayName,
   ) {
     final previousIncome = provider.total(previousItems, true);
-    final previousExpense = provider.total(previousItems, false);
+    final previousExpense = provider.total(previousItems, false) +
+        _transferFees(provider, _previousRange(_activeRange()));
     final categories = <String, int>{};
     for (final movement in items.where((movement) => !movement.income)) {
       categories.update(
         movement.category,
         (value) => value + movement.amount,
         ifAbsent: () => movement.amount,
+      );
+    }
+    final fees = _transferFees(provider, _activeRange());
+    if (fees > 0) {
+      categories.update(
+        'Comisiones',
+        (value) => value + fees,
+        ifAbsent: () => fees,
       );
     }
 
@@ -670,8 +682,10 @@ class _HomeScreenState extends State<HomeScreen> {
             final data = Map<String, Object?>.from(account['data'] as Map);
             total += _calculatedBalance(
               (data['initialBalance'] as num?)?.toInt() ?? 0,
+              account['_id'] as String,
               provider.movements
                   .where((movement) => movement.accountId == account['_id']),
+              provider.transfers,
             );
           }
           var availableCredit = 0;
@@ -746,12 +760,33 @@ class _HomeScreenState extends State<HomeScreen> {
         },
       );
 
-  int _calculatedBalance(int initial, Iterable<Movement> movements) =>
-      movements.fold<int>(
-        initial,
-        (sum, movement) =>
-            sum + (movement.income ? movement.amount : -movement.amount),
-      );
+  int _calculatedBalance(
+    int initial,
+    String accountId,
+    Iterable<Movement> movements,
+    Iterable<Transfer> transfers,
+  ) {
+    var balance = movements.fold<int>(
+      initial,
+      (sum, movement) =>
+          sum + (movement.income ? movement.amount : -movement.amount),
+    );
+    for (final transfer in transfers.where((item) => item.isActive)) {
+      balance += TransferBalance.accountDelta(transfer, accountId);
+    }
+    return balance;
+  }
+
+  int _transferFees(FinanceProvider provider, DateTimeRange range) =>
+      provider.transfers
+          .where(
+            (transfer) =>
+                transfer.isActive &&
+                transfer.fee > 0 &&
+                !transfer.date.isBefore(range.start) &&
+                !transfer.date.isAfter(range.end),
+          )
+          .fold(0, (sum, transfer) => sum + transfer.fee);
 
   Widget _accountBalanceTile(
     Map<String, Object?> record,
@@ -764,8 +799,10 @@ class _HomeScreenState extends State<HomeScreen> {
         : data['name'] as String? ?? 'Cuenta';
     final balance = _calculatedBalance(
       (data['initialBalance'] as num?)?.toInt() ?? 0,
+      record['_id'] as String,
       provider.movements
           .where((movement) => movement.accountId == record['_id']),
+      provider.transfers,
     );
     return ListTile(
       dense: true,

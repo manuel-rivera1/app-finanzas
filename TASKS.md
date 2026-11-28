@@ -4,6 +4,28 @@ Auditoría del repositorio: 28 de noviembre de 2026. Estados basados en archivos
 
 **Leyenda:** `[x]` implementado y comprobado; `[~]` parcial, con trabajo pendiente; `[ ]` pendiente; `[!]` requiere evidencia externa o prueba física.
 
+## Estados de aceptación (canónicos)
+
+Valores permitidos: **PENDIENTE**, **EN PROGRESO**, **IMPLEMENTADO**, **PROBADO**, **REQUIERE VALIDACIÓN FÍSICA**. La tabla distingue partes que compilan de las que tienen pruebas automatizadas o integración externa.
+
+### Bloque 1 — Transferencias internas
+
+| Tarea | Modelo | Backend/API | Persistencia | Interfaz | Validaciones | Pruebas | Integración / física |
+|---|---|---|---|---|---|---|---|
+| Transferencia entre cuentas propias con comisión | PROBADO: `Transfer` en Dart y Mongoose; principal/comisión enteros | PROBADO: `GET/POST/PUT/DELETE /api/transfers`, reversión, idempotencia por usuario y versión optimista | IMPLEMENTADO: Mongo ledger de una operación; SQLite cifrada con cola/reintentos y migración v4 | IMPLEMENTADO: formulario, lista, editar, borrar, revertir e historial en cuenta | PROBADO: propietario, cuentas activas/distintas, montos seguros, comisión y fechas | PROBADO: 17 backend; Flutter analiza limpio y 4 pruebas de balance/serialización | EN PROGRESO: despliegue Render no comprobado en esta ejecución por fallo de resolución DNS local. REQUIERE VALIDACIÓN FÍSICA para modo avión, reinicio y experiencia Android |
+
+### Bloques 2–8
+
+| Bloque/tarea | Modelo | Backend/API | Persistencia | Interfaz | Validaciones | Pruebas | Integración / física |
+|---|---|---|---|---|---|---|---|
+| 2. Metas avanzadas y aportes/retiros/reservas/hitos | PENDIENTE; existe objetivo básico | PENDIENTE para ledger de aportes/reservas | PENDIENTE offline y Mongo ledger | EN PROGRESO: CRUD básico y simulador inicial; falta detalle premium | PENDIENTE para exceso/doble reserva y reglas contables | PENDIENTE para movimientos de ledger | PENDIENTE; física requerida para galería/notificaciones |
+| 3. Categorización y contactos financieros | PENDIENTE | PENDIENTE para sincronizar reglas/contactos | PENDIENTE | PENDIENTE para bandeja y preferencias | PENDIENTE: prioridad local, confianza y no inferir motivo | PENDIENTE | No requiere prueba bancaria física para reglas locales |
+| 4. Captura bancaria Android | PENDIENTE: parser/servicio/canal Kotlin | No se enviará texto de notificación al backend | PENDIENTE: cola local cifrada | PENDIENTE: consentimiento, estado, entidades individuales | PENDIENTE: allowlist, descarte de autenticación y datos sensibles | PENDIENTE: fixtures sintéticos claramente marcados | REQUIERE VALIDACIÓN FÍSICA antes de afirmar compatibilidad |
+| 5. Bandeja de revisión | PENDIENTE | PENDIENTE para sincronización de estado | PENDIENTE local cifrado | PENDIENTE: confirmar/editar/ignorar/vincular | PENDIENTE: pendiente no altera cuentas/estadísticas | PENDIENTE | REQUIERE VALIDACIÓN FÍSICA para notifications |
+| 6. Offline de todos los módulos | EN PROGRESO: transfer Dart ya tiene modelo/cola | PROBADO solo para transferencias, movimiento y CRUD remoto existente | EN PROGRESO: caché cifrada de lectura para registros financieros; cola de escritura offline solo en movimientos/transferencias | Parcial: formulario puede leer cuentas cacheadas tras sincronización previa | PENDIENTE: conflictos para nuevas entidades y restauración multiusuario | PENDIENTE para pruebas SQLite offline y conflictos | REQUIERE VALIDACIÓN FÍSICA para modo avión, reinicio y reconexión |
+| 7. PIN/biometría/privacidad Android | PENDIENTE | No aplica | PENDIENTE de preferencia segura | PENDIENTE | PENDIENTE | PENDIENTE Kotlin/Flutter | REQUIERE VALIDACIÓN FÍSICA de biometría y vista de recientes |
+| 8. Rediseño integral restante | EN PROGRESO: tema central existe | No aplica | PENDIENTE para preferencias | EN PROGRESO solo acceso, icono/splash; demás pantallas pendientes | PENDIENTE: accesibilidad, escalado y tema claro/oscuro integral | PENDIENTE: widget/screenshot tests | REQUIERE VALIDACIÓN FÍSICA/visual al contar con emulador o teléfono |
+
 ## Arquitectura y entrega actual
 
 - [x] Flutter con API Express y MongoDB Atlas; APK de producción ya existente firmado para `com.financontrol.financontrol`.
@@ -13,7 +35,8 @@ Auditoría del repositorio: 28 de noviembre de 2026. Estados basados en archivos
 - [x] Registros remotos con validación y aislamiento para categorías, cuentas, tarjetas, presupuestos, metas, deudas, recurrentes y ajustes.
 - [x] Exportación de movimientos a PDF, Excel y CSV; dashboard con filtros de período, comparación, resumen, pagos próximos y ocultamiento de saldos.
 - [x] El `package-lock.json` raíz sin seguimiento no tiene un `package.json` raíz y no es necesario para las dependencias (que están en `backend/package-lock.json` y `mobile/pubspec.lock`); se conserva intacto.
-- [x] Validación de esta continuación: `flutter analyze` limpio, 10 pruebas Flutter aprobadas (5 de períodos y 5 de proyección) y 10 pruebas backend aprobadas.
+- [x] Validación de transferencias y caché de lectura cifrada: `flutter analyze` limpio, 14 pruebas Flutter aprobadas y 17 pruebas backend aprobadas.
+- [ ] Verificación actual de `/health` pendiente: el entorno no pudo resolver `financontrol-api.onrender.com`; no se infiere que el servicio esté caído.
 
 ## Requisitos por fase
 
@@ -79,9 +102,11 @@ Auditoría del repositorio: 28 de noviembre de 2026. Estados basados en archivos
 - [ ] Mantener confirmación obligatoria por defecto; pendientes no deben modificar saldos, presupuesto ni estadísticas.
 
 ### Fase 13 — Transferencias e integridad
-- [ ] Añadir modelo/API/almacenamiento para transferencias internas, comisiones separadas, reversión e idempotencia.
-- [ ] Conciliar movimientos relacionados sin unir operaciones ambiguas; evitar doble conteo de compras con tarjeta y pago de tarjeta.
-- [ ] Probar transferencia de mismo propietario sin alterar ingreso, gasto ni patrimonio.
+- [x] Añadir modelo Mongoose/Dart, endpoint autenticado, ledger separado, cuota idempotente, editado versionado, eliminación auditable y reversión idempotente.
+- [x] Implementar cola local cifrada de transferencias y aplicar deltas a saldos de cuentas; el principal no cambia patrimonio, solo la comisión reduce el neto.
+- [x] Incorporar comisiones a egresos del dashboard y presupuestos sin tratar el principal como gasto.
+- [ ] Conciliar movimientos bancarios relacionados sin unir operaciones ambiguas; evitar doble conteo de compras con tarjeta y pago de tarjeta.
+- [x] Probar transferencias sin comisión, con comisión, destino/origen, reversión, serialización, idempotencia, propiedad y versión concurrente.
 
 ### Fase 14 — Metas de ahorro
 - [~] CRUD remoto básico con nombre, objetivo, ahorrado, aporte mensual estimado y fecha objetivo.
@@ -112,7 +137,9 @@ Auditoría del repositorio: 28 de noviembre de 2026. Estados basados en archivos
 
 ### Fase 18 — Offline completo
 - [~] Offline-first y sincronización solo para movimientos; la cola maneja idempotencia/conflictos de movimiento.
-- [ ] Persistir y sincronizar cuentas, categorías, presupuestos, metas/aportes, deudas, contactos/reglas, transferencias, pendientes y preferencias.
+- [x] Cachear cifrados los registros financieros ya consultados y usar esa copia para lectura sin red con aviso explícito.
+- [x] Persistir y sincronizar transferencias con cola cifrada e idempotencia local.
+- [ ] Implementar cola de escritura y sincronización de cuentas, categorías, presupuestos, metas/aportes, deudas, contactos/reglas, pendientes y preferencias.
 - [ ] Implementar migraciones, borrados/conflictos, reintentos acotados, indicadores y restauración en dispositivo nuevo.
 - [!] La ejecución en segundo plano depende de restricciones Android; documentar límites y probar revocaciones/reinicio físicamente.
 
@@ -141,7 +168,7 @@ Auditoría del repositorio: 28 de noviembre de 2026. Estados basados en archivos
 - [!] No hay evidencia de dispositivo/emulador conectado en esta auditoría; no afirmar capturas ni aprobación visual.
 
 ### Fase 24 — Calidad
-- [x] En esta continuación: `flutter analyze` limpio, `flutter test` (10) y `npm test` backend (10) aprobados.
+- [x] En esta continuación: `flutter analyze` limpio, `flutter test` (14) y `npm test` backend (17) aprobados.
 - [x] Compilar el APK ARM64 release y verificar firma v2, paquete, versión y ABI.
 - [ ] Ejecutar auditoría de dependencias/vulnerabilidades.
 - [ ] Añadir pruebas focalizadas para metas, reservas, transferencias, categorización, deduplicación, offline, conflictos y validadores nuevos.

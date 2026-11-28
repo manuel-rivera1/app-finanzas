@@ -3,12 +3,15 @@ import 'package:provider/provider.dart';
 import 'package:flutter/services.dart';
 
 import '../data/api_config.dart';
+import '../models/transfer.dart';
 import '../providers/auth_provider.dart';
 import '../providers/finance_provider.dart';
 import '../services/payment_notification_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/money.dart';
+import '../utils/transfer_balance.dart';
 import 'goal_simulator_dialog.dart';
+import 'transfer_screen.dart';
 
 class _FieldDefinition {
   final String key;
@@ -28,6 +31,23 @@ class _FieldDefinition {
     this.options = const [],
     this.defaultValue,
   });
+}
+
+int _calculatedAccountBalance(
+  Map<String, Object?> record,
+  FinanceProvider finance,
+) {
+  final id = record['_id'] as String;
+  final data = Map<String, Object?>.from(record['data'] as Map);
+  var balance = (data['initialBalance'] as num?)?.toInt() ?? 0;
+  for (final movement
+      in finance.movements.where((item) => item.accountId == id)) {
+    balance += movement.income ? movement.amount : -movement.amount;
+  }
+  for (final transfer in finance.transfers.where((item) => item.isActive)) {
+    balance += TransferBalance.accountDelta(transfer, id);
+  }
+  return balance;
 }
 
 class FinanceModulesScreen extends StatefulWidget {
@@ -229,6 +249,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
   final Map<String, List<Map<String, Object?>>> _records = {};
   bool _loading = true;
   String? _error;
+  String? _warning;
   bool? _notificationsAllowed;
   bool _showArchivedAccounts = false;
   DateTime _calendarDate = DateTime.now();
@@ -254,11 +275,27 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
     setState(() {
       _loading = true;
       _error = null;
+      _warning = null;
     });
     try {
       final finance = context.read<FinanceProvider>();
+      final unavailable = <String>[];
       for (final type in _modules.keys) {
-        _records[type] = await finance.db.records(type);
+        try {
+          _records[type] = await finance.db.records(type);
+        } catch (error) {
+          _records[type] = [];
+          unavailable.add('${_modules[type]}: ${apiErrorMessage(error)}');
+        }
+      }
+      if (unavailable.length == _modules.length) {
+        throw StateError(unavailable.join('\n'));
+      }
+      if (unavailable.isNotEmpty) {
+        _warning =
+            'Algunos módulos no tienen una copia local disponible:\n${unavailable.join('\n')}';
+      } else {
+        _warning = finance.db.recordsCacheNotice;
       }
       final settings = _records['settings']!;
       if (settings.isNotEmpty && mounted) {
@@ -382,9 +419,14 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                     ),
                   )
                 : DefaultTabController(
-                    length: _modules.length + 2,
+                    length: _modules.length + 3,
                     child: Column(
                       children: [
+                        if (_warning != null)
+                          MaterialBanner(
+                            content: Text(_warning!),
+                            actions: const [SizedBox.shrink()],
+                          ),
                         if (_notificationsAllowed == false)
                           const MaterialBanner(
                             content: Text(
@@ -400,6 +442,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                             ..addAll(const [
                               Tab(text: 'Calendario'),
                               Tab(text: 'Transporte'),
+                              Tab(text: 'Transferencias'),
                             ]),
                         ),
                         Expanded(
@@ -410,6 +453,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                               ..addAll([
                                 _calendarTab(),
                                 _transportTab(),
+                                _transferTab(),
                               ]),
                           ),
                         ),
@@ -485,14 +529,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
     for (final account in _records['account'] ?? []) {
       final data = Map<String, Object?>.from(account['data'] as Map);
       if (data['archived'] == true) continue;
-      totalBalance += (data['initialBalance'] as num?)?.toInt() ?? 0;
-      totalBalance += finance.movements
-          .where((movement) => movement.accountId == account['_id'])
-          .fold<int>(
-            0,
-            (sum, movement) =>
-                sum + (movement.income ? movement.amount : -movement.amount),
-          );
+      totalBalance += _calculatedAccountBalance(account, finance);
     }
     var availableCredit = 0;
     for (final card in _records['card'] ?? []) {
@@ -555,12 +592,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
           .where((movement) => movement.accountId == record['_id'])
           .toList();
       final initialBalance = (data['initialBalance'] as num?)?.toInt() ?? 0;
-      final calculatedBalance = initialBalance +
-          linkedMovements.fold<int>(
-            0,
-            (sum, movement) =>
-                sum + (movement.income ? movement.amount : -movement.amount),
-          );
+      final calculatedBalance = _calculatedAccountBalance(record, finance);
       details.add('Saldo inicial: ${money(initialBalance)}');
       details.add('Saldo calculado: ${money(calculatedBalance)}');
       if (data['verifiedBalance'] is num) {
@@ -607,8 +639,27 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
         final category = data['category'] as String? ?? '';
         return category.isEmpty || movement.category == category;
       }).fold(0, (sum, movement) => sum + movement.amount);
+      final category = data['category'] as String? ?? '';
+      final includeTransferFees = category.isEmpty || category == 'Comisiones';
+      final transferFees = includeTransferFees
+          ? finance.transfers.where((transfer) {
+              if (!transfer.isActive ||
+                  transfer.fee == 0 ||
+                  transfer.date.isBefore(DateTime(
+                    startDate.year,
+                    startDate.month,
+                    startDate.day,
+                  )) ||
+                  transfer.date.year != now.year ||
+                  transfer.date.month != now.month) {
+                return false;
+              }
+              return data['period'] != 'fortnightly' ||
+                  (transfer.date.day <= 15) == (now.day <= 15);
+            }).fold(0, (sum, transfer) => sum + transfer.fee)
+          : 0;
       details.add(
-          'Usado: ${money(inPeriod)} / ${money((data['amount'] as num).toInt())}');
+          'Usado: ${money(inPeriod + transferFees)} / ${money((data['amount'] as num).toInt())}');
     }
     if (type == 'goal') {
       final saved = (data['savedAmount'] as num).toInt();
@@ -752,6 +803,70 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
             : movement.cardId == id)
         .toList()
       ..sort((left, right) => right.date.compareTo(left.date));
+    final transfers = type == 'account'
+        ? finance.transfers
+            .where((transfer) =>
+                transfer.sourceAccountId == id ||
+                transfer.destinationAccountId == id)
+            .toList()
+        : <Transfer>[];
+    final history = <({DateTime date, Widget tile})>[
+      for (final movement in movements)
+        (
+          date: movement.date,
+          tile: ListTile(
+            title: Text(movement.title),
+            subtitle: Text(
+              '${movement.category} · '
+              '${movement.date.day.toString().padLeft(2, '0')}/'
+              '${movement.date.month.toString().padLeft(2, '0')}/'
+              '${movement.date.year}',
+            ),
+            trailing: Text(
+              '${movement.income ? '+' : '-'}${money(movement.amount)}',
+              style: TextStyle(
+                color: movement.income
+                    ? Theme.of(context).extension<AppSemanticColors>()!.income
+                    : Theme.of(context).extension<AppSemanticColors>()!.expense,
+              ),
+            ),
+          ),
+        ),
+      for (final transfer in transfers)
+        (
+          date: transfer.date,
+          tile: ListTile(
+            leading: const Icon(Icons.swap_horiz_rounded),
+            title: Text(
+              transfer.reversedAt != null
+                  ? 'Transferencia revertida'
+                  : transfer.sourceAccountId == id
+                      ? 'Transferencia enviada'
+                      : 'Transferencia recibida',
+            ),
+            subtitle: Text(
+              '${transfer.date.day.toString().padLeft(2, '0')}/'
+              '${transfer.date.month.toString().padLeft(2, '0')}/'
+              '${transfer.date.year}'
+              '${transfer.description.isEmpty ? '' : ' · ${transfer.description}'}'
+              '${transfer.sourceAccountId == id && transfer.fee > 0 ? ' · Comisión ${money(transfer.fee)}' : ''}',
+            ),
+            trailing: Text(
+              transfer.reversedAt != null
+                  ? 'Revertida'
+                  : '${transfer.sourceAccountId == id ? '-' : '+'}'
+                      '${money(transfer.amount + (transfer.sourceAccountId == id ? transfer.fee : 0))}',
+              style: TextStyle(
+                color: transfer.reversedAt != null
+                    ? Theme.of(context).colorScheme.onSurfaceVariant
+                    : Theme.of(context)
+                        .extension<AppSemanticColors>()!
+                        .transfer,
+              ),
+            ),
+          ),
+        ),
+    ]..sort((left, right) => right.date.compareTo(left.date));
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -768,35 +883,14 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                 ),
               ),
               Expanded(
-                child: movements.isEmpty
+                child: history.isEmpty
                     ? const Center(
                         child: Text('No hay movimientos vinculados todavía.'),
                       )
                     : ListView.builder(
-                        itemCount: movements.length,
+                        itemCount: history.length,
                         itemBuilder: (context, index) {
-                          final movement = movements[index];
-                          return ListTile(
-                            title: Text(movement.title),
-                            subtitle: Text(
-                              '${movement.category} · '
-                              '${movement.date.day.toString().padLeft(2, '0')}/'
-                              '${movement.date.month.toString().padLeft(2, '0')}/'
-                              '${movement.date.year}',
-                            ),
-                            trailing: Text(
-                              '${movement.income ? '+' : '-'}${money(movement.amount)}',
-                              style: TextStyle(
-                                color: movement.income
-                                    ? Theme.of(context)
-                                        .extension<AppSemanticColors>()!
-                                        .income
-                                    : Theme.of(context)
-                                        .extension<AppSemanticColors>()!
-                                        .expense,
-                              ),
-                            ),
-                          );
+                          return history[index].tile;
                         },
                       ),
               ),
@@ -946,6 +1040,200 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
         ),
       ],
     );
+  }
+
+  Widget _transferTab() {
+    final transfers = context.watch<FinanceProvider>().transfers;
+    return RefreshIndicator(
+      onRefresh: _load,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
+        children: [
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(18),
+              child: Row(
+                children: [
+                  CircleAvatar(
+                    backgroundColor: Theme.of(context)
+                        .colorScheme
+                        .primary
+                        .withValues(alpha: 0.18),
+                    child: const Icon(Icons.swap_horiz_rounded),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Transferencias entre tus cuentas',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                        const SizedBox(height: 4),
+                        const Text(
+                          'No suman ingresos ni gastos. Las comisiones se '
+                          'muestran separadas.',
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          FilledButton.icon(
+            onPressed: () => _editTransfer(),
+            icon: const Icon(Icons.add_rounded),
+            label: const Text('Nueva transferencia'),
+          ),
+          const SizedBox(height: 12),
+          if (transfers.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 40),
+              child: Text(
+                'Todavía no tienes transferencias propias registradas.',
+                textAlign: TextAlign.center,
+              ),
+            ),
+          for (final transfer in transfers) _transferTile(transfer),
+        ],
+      ),
+    );
+  }
+
+  Widget _transferTile(Transfer transfer) {
+    final source = _accountLabel(transfer.sourceAccountId);
+    final destination = _accountLabel(transfer.destinationAccountId);
+    final semantic = Theme.of(context).extension<AppSemanticColors>()!;
+    return Card(
+      margin: const EdgeInsets.only(bottom: 8),
+      child: ListTile(
+        leading: CircleAvatar(
+          backgroundColor: semantic.transfer.withValues(alpha: 0.14),
+          child: Icon(Icons.swap_horiz_rounded, color: semantic.transfer),
+        ),
+        title: Text(
+            '${money(transfer.amount)}${transfer.fee == 0 ? '' : ' + comisión ${money(transfer.fee)}'}'),
+        subtitle: Text(
+          '$source → $destination · '
+          '${transfer.date.day}/${transfer.date.month}/${transfer.date.year}'
+          '${transfer.description.isEmpty ? '' : '\n${transfer.description}'}'
+          '${transfer.reversedAt != null ? '\nRevertida' : ''}'
+          '${transfer.deletedAt != null ? '\nEliminada' : ''}',
+          maxLines: 3,
+          overflow: TextOverflow.ellipsis,
+        ),
+        isThreeLine: transfer.description.isNotEmpty ||
+            transfer.reversedAt != null ||
+            transfer.deletedAt != null,
+        trailing: PopupMenuButton<String>(
+          enabled: transfer.deletedAt == null,
+          onSelected: (action) {
+            if (action == 'edit') _editTransfer(transfer);
+            if (action == 'reverse') _reverseTransfer(transfer);
+            if (action == 'delete') _deleteTransfer(transfer);
+          },
+          itemBuilder: (_) => [
+            if (transfer.isActive)
+              const PopupMenuItem(value: 'edit', child: Text('Editar')),
+            if (transfer.isActive)
+              const PopupMenuItem(value: 'reverse', child: Text('Revertir')),
+            if (transfer.isActive)
+              const PopupMenuItem(value: 'delete', child: Text('Eliminar')),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _accountLabel(String id) {
+    final record = (_records['account'] ?? []).where(
+      (item) => item['_id'] == id,
+    );
+    if (record.isEmpty) return 'Cuenta archivada';
+    final data = Map<String, Object?>.from(record.first['data'] as Map);
+    final alias = data['alias'] as String?;
+    return alias?.isNotEmpty == true
+        ? alias!
+        : data['name'] as String? ?? 'Cuenta';
+  }
+
+  Future<void> _editTransfer([Transfer? transfer]) async {
+    await Navigator.push<void>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => TransferScreen(transfer: transfer),
+      ),
+    );
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _reverseTransfer(Transfer transfer) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Revertir transferencia'),
+        content: const Text(
+          'La operación dejará de afectar los saldos calculados. '
+          'La comisión también se revertirá en este registro.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Revertir'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await context.read<FinanceProvider>().reverseTransfer(transfer.id!);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo revertir: $error')),
+        );
+      }
+    }
+  }
+
+  Future<void> _deleteTransfer(Transfer transfer) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Eliminar transferencia'),
+        content: const Text(
+          'La transferencia se conservará en el historial de sincronización, '
+          'pero dejará de afectar los saldos.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Eliminar'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await context.read<FinanceProvider>().removeTransfer(transfer.id!);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo eliminar: $error')),
+        );
+      }
+    }
   }
 
   DateTime _recurrenceDate(DateTime start, String frequency, int occurrence) {

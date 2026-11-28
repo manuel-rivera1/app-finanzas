@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import '../data/database.dart';
 import '../models/movement.dart';
+import '../models/transfer.dart';
 
 class FinanceProvider extends ChangeNotifier {
   final FinanceDatabase db;
@@ -25,6 +26,7 @@ class FinanceProvider extends ChangeNotifier {
   }
 
   List<Movement> movements = [];
+  List<Transfer> transfers = [];
   bool loading = true;
   bool syncing = false;
   String? error;
@@ -49,6 +51,7 @@ class FinanceProvider extends ChangeNotifier {
     _notify();
     try {
       movements = await db.all();
+      transfers = await db.transfers();
     } catch (exception) {
       error = 'No se pudieron leer los datos locales: $exception';
     } finally {
@@ -72,6 +75,7 @@ class FinanceProvider extends ChangeNotifier {
       }
       try {
         movements = await db.all();
+        transfers = await db.transfers();
       } catch (exception) {
         error = 'No se pudieron leer los datos locales: $exception';
       }
@@ -107,6 +111,28 @@ class FinanceProvider extends ChangeNotifier {
   Future<void> remove(String id) async {
     await db.remove(id);
     movements = await db.all();
+    _notify();
+    unawaited(synchronize());
+  }
+
+  Future<void> saveTransfer(Transfer transfer) async {
+    await db.saveTransfer(transfer);
+    transfers = await db.transfers();
+    error = null;
+    _notify();
+    unawaited(synchronize());
+  }
+
+  Future<void> removeTransfer(String id) async {
+    await db.removeTransfer(id);
+    transfers = await db.transfers();
+    _notify();
+    unawaited(synchronize());
+  }
+
+  Future<void> reverseTransfer(String id) async {
+    await db.reverseTransfer(id);
+    transfers = await db.transfers();
     _notify();
     unawaited(synchronize());
   }

@@ -1,6 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
@@ -8,6 +11,7 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 import '../models/movement.dart';
+import '../models/transfer.dart';
 import 'api_config.dart';
 import 'auth_service.dart';
 
@@ -22,6 +26,7 @@ class FinanceDatabase {
   Future<void>? _syncInFlight;
   DateTime? nextRetryAt;
   String? syncError;
+  String? recordsCacheNotice;
 
   FinanceDatabase(
     this._auth, {
@@ -34,7 +39,7 @@ class FinanceDatabase {
     final directory = await getDatabasesPath();
     return openDatabase(
       p.join(directory, 'financontrol.db'),
-      version: 2,
+      version: 4,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE movements (
@@ -54,12 +59,70 @@ class FinanceDatabase {
         await db.execute(
           'CREATE UNIQUE INDEX movements_remote_id ON movements(account_id, remote_id) WHERE remote_id IS NOT NULL',
         );
+        await db.execute('''
+          CREATE TABLE transfers (
+            local_id TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            remote_id TEXT,
+            server_version INTEGER NOT NULL DEFAULT 1,
+            encrypted_payload TEXT NOT NULL,
+            deleted INTEGER NOT NULL DEFAULT 0,
+            pending_action TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            retry_at INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (account_id, local_id)
+          )
+        ''');
+        await db.execute(
+          'CREATE UNIQUE INDEX transfers_remote_id ON transfers(account_id, remote_id) WHERE remote_id IS NOT NULL',
+        );
+        await db.execute('''
+          CREATE TABLE finance_records_cache (
+            account_id TEXT NOT NULL,
+            type TEXT NOT NULL,
+            encrypted_payload TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (account_id, type)
+          )
+        ''');
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
           await db.execute(
             'ALTER TABLE movements ADD COLUMN server_version INTEGER NOT NULL DEFAULT 1',
           );
+        }
+        if (oldVersion < 3) {
+          await db.execute('''
+            CREATE TABLE transfers (
+              local_id TEXT NOT NULL,
+              account_id TEXT NOT NULL,
+              remote_id TEXT,
+              server_version INTEGER NOT NULL DEFAULT 1,
+              encrypted_payload TEXT NOT NULL,
+              deleted INTEGER NOT NULL DEFAULT 0,
+              pending_action TEXT,
+              attempts INTEGER NOT NULL DEFAULT 0,
+              retry_at INTEGER NOT NULL DEFAULT 0,
+              updated_at TEXT NOT NULL,
+              PRIMARY KEY (account_id, local_id)
+            )
+          ''');
+          await db.execute(
+            'CREATE UNIQUE INDEX transfers_remote_id ON transfers(account_id, remote_id) WHERE remote_id IS NOT NULL',
+          );
+        }
+        if (oldVersion < 4) {
+          await db.execute('''
+            CREATE TABLE finance_records_cache (
+              account_id TEXT NOT NULL,
+              type TEXT NOT NULL,
+              encrypted_payload TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              PRIMARY KEY (account_id, type)
+            )
+          ''');
         }
       },
     );
@@ -176,15 +239,183 @@ class FinanceDatabase {
     );
   }
 
-  Future<List<Map<String, Object?>>> records(String type) async {
-    final response = await _request(
-      (token) => http
-          .get(_financeUri(type), headers: _headers(token))
-          .timeout(ApiConfig.requestTimeout),
+  Future<List<Transfer>> transfers() async {
+    final accountId = await _requiredAccountId();
+    final rows = await (await _database).query(
+      'transfers',
+      where: 'account_id = ? AND deleted = 0',
+      whereArgs: [accountId],
+      orderBy: 'updated_at DESC',
     );
-    final result = _check(response) as List;
-    return result
-        .map((item) => Map<String, Object?>.from(item as Map))
+    final result = <Transfer>[];
+    for (final row in rows) {
+      result.add(Transfer.fromMap(
+        await _decrypt(row['encrypted_payload'] as String),
+      ));
+    }
+    return result;
+  }
+
+  Future<void> saveTransfer(Transfer transfer) async {
+    if (transfer.sourceAccountId.toLowerCase() ==
+            transfer.destinationAccountId.toLowerCase() ||
+        transfer.amount <= 0 ||
+        transfer.fee < 0 ||
+        transfer.amount > 1000000000000 ||
+        transfer.fee > 1000000000000 ||
+        transfer.amount + transfer.fee > 2000000000000) {
+      throw ArgumentError('Datos de transferencia inválidos.');
+    }
+    final accountId = await _requiredAccountId();
+    final database = await _database;
+    final localId = transfer.id ?? _newId();
+    final encrypted = await _encrypt(transfer.toMap()..['id'] = localId);
+    final existing = await database.query(
+      'transfers',
+      columns: ['remote_id', 'server_version'],
+      where: 'account_id = ? AND local_id = ?',
+      whereArgs: [accountId, localId],
+      limit: 1,
+    );
+    await database.insert(
+      'transfers',
+      {
+        'local_id': localId,
+        'account_id': accountId,
+        'remote_id': existing.isEmpty ? null : existing.first['remote_id'],
+        'server_version': existing.isEmpty
+            ? transfer.version
+            : existing.first['server_version'],
+        'encrypted_payload': encrypted,
+        'deleted': 0,
+        'pending_action': 'upsert',
+        'attempts': 0,
+        'retry_at': 0,
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> removeTransfer(String id) async {
+    final accountId = await _requiredAccountId();
+    await (await _database).update(
+      'transfers',
+      {
+        'deleted': 1,
+        'pending_action': 'delete',
+        'attempts': 0,
+        'retry_at': 0,
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      },
+      where: 'account_id = ? AND local_id = ?',
+      whereArgs: [accountId, id],
+    );
+  }
+
+  Future<void> reverseTransfer(String id) async {
+    final accountId = await _requiredAccountId();
+    final database = await _database;
+    final rows = await database.query(
+      'transfers',
+      columns: ['encrypted_payload'],
+      where: 'account_id = ? AND local_id = ? AND deleted = 0',
+      whereArgs: [accountId, id],
+      limit: 1,
+    );
+    if (rows.isEmpty) throw StateError('No se encontró la transferencia.');
+    final transfer = Transfer.fromMap(
+      await _decrypt(rows.first['encrypted_payload'] as String),
+    );
+    if (!transfer.isActive) {
+      throw StateError('La transferencia ya fue revertida o eliminada.');
+    }
+    final reversed = Transfer.fromMap({
+      ...transfer.toMap(),
+      'reversedAt': DateTime.now().toUtc().toIso8601String(),
+    });
+    await database.update(
+      'transfers',
+      {
+        'encrypted_payload': await _encrypt(reversed.toMap()..['id'] = id),
+        'pending_action': 'reverse',
+        'attempts': 0,
+        'retry_at': 0,
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      },
+      where: 'account_id = ? AND local_id = ?',
+      whereArgs: [accountId, id],
+    );
+  }
+
+  Future<List<Map<String, Object?>>> records(String type) async {
+    try {
+      final connectivity = await Connectivity().checkConnectivity();
+      if (connectivity.every((result) => result == ConnectivityResult.none)) {
+        throw const SocketException('Sin conexión de red');
+      }
+      final response = await _request(
+        (token) => http
+            .get(_financeUri(type), headers: _headers(token))
+            .timeout(ApiConfig.requestTimeout),
+      );
+      final result = (_check(response) as List)
+          .map((item) => Map<String, Object?>.from(item as Map))
+          .toList();
+      await _cacheRecords(type, result);
+      recordsCacheNotice = null;
+      return result;
+    } catch (error) {
+      final recoverable = error is SocketException ||
+          error is TimeoutException ||
+          error is HttpException ||
+          error is HandshakeException ||
+          RegExp(r'API: 5\d\d').hasMatch(error.toString());
+      if (!recoverable || error is SessionExpiredException) rethrow;
+      final cached = await _cachedRecords(type);
+      if (cached == null) rethrow;
+      recordsCacheNotice =
+          'Sin conexión: se muestran los últimos datos sincronizados de tus módulos.';
+      return cached;
+    }
+  }
+
+  Future<void> _cacheRecords(
+    String type,
+    List<Map<String, Object?>> records,
+  ) async {
+    final accountId = await _requiredAccountId();
+    final database = await _database;
+    final encrypted = await _encrypt({'records': records});
+    await database.insert(
+      'finance_records_cache',
+      {
+        'account_id': accountId,
+        'type': type,
+        'encrypted_payload': encrypted,
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<List<Map<String, Object?>>?> _cachedRecords(String type) async {
+    final accountId = await _requiredAccountId();
+    final rows = await (await _database).query(
+      'finance_records_cache',
+      columns: ['encrypted_payload'],
+      where: 'account_id = ? AND type = ?',
+      whereArgs: [accountId, type],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final decoded = await _decrypt(rows.first['encrypted_payload'] as String);
+    final records = decoded['records'];
+    if (records is! List) {
+      throw const FormatException('Caché de módulos inválida');
+    }
+    return records
+        .map((record) => Map<String, Object?>.from(record as Map))
         .toList();
   }
 
@@ -237,17 +468,48 @@ class FinanceDatabase {
     try {
       for (var pass = 0; pass < 10; pass++) {
         await _pushPending();
+        await _pushPendingTransfers();
         final accountId = await _requiredAccountId();
         final pending = await (await _database).rawQuery(
-          'SELECT COUNT(*) AS count FROM movements WHERE account_id = ? AND pending_action IS NOT NULL AND retry_at <= ?',
-          [accountId, DateTime.now().millisecondsSinceEpoch],
+          '''SELECT
+            (SELECT COUNT(*) FROM movements
+              WHERE account_id = ? AND pending_action IS NOT NULL AND retry_at <= ?)
+            +
+            (SELECT COUNT(*) FROM transfers
+              WHERE account_id = ? AND pending_action IS NOT NULL AND retry_at <= ?)
+            AS count''',
+          [
+            accountId,
+            DateTime.now().millisecondsSinceEpoch,
+            accountId,
+            DateTime.now().millisecondsSinceEpoch,
+          ],
         );
         if ((pending.first['count'] as int) == 0) break;
       }
       await _pullRemote();
+      await _pullRemoteTransfers();
       final pending = await (await _database).rawQuery(
-        'SELECT COUNT(*) AS count, MIN(retry_at) AS retry_at FROM movements WHERE account_id = ? AND pending_action IS NOT NULL',
-        [await _requiredAccountId()],
+        '''SELECT
+          (SELECT COUNT(*) FROM movements
+            WHERE account_id = ? AND pending_action IS NOT NULL)
+          +
+          (SELECT COUNT(*) FROM transfers
+            WHERE account_id = ? AND pending_action IS NOT NULL)
+          AS count,
+          (SELECT MIN(retry_at) FROM (
+            SELECT retry_at FROM movements
+              WHERE account_id = ? AND pending_action IS NOT NULL
+            UNION ALL
+            SELECT retry_at FROM transfers
+              WHERE account_id = ? AND pending_action IS NOT NULL
+          )) AS retry_at''',
+        [
+          await _requiredAccountId(),
+          await _requiredAccountId(),
+          await _requiredAccountId(),
+          await _requiredAccountId(),
+        ],
       );
       if ((pending.first['count'] as int) > 0) {
         final retryAt = pending.first['retry_at'] as int?;
@@ -263,7 +525,7 @@ class FinanceDatabase {
       nextRetryAt ??= DateTime.now().add(const Duration(seconds: 5));
       syncError =
           'Sin sincronizar; los cambios siguen guardados en este dispositivo. '
-              '${apiErrorMessage(error)}';
+          '${apiErrorMessage(error)}';
     }
   }
 
@@ -438,6 +700,180 @@ class FinanceDatabase {
     }
   }
 
+  Future<void> _pushPendingTransfers() async {
+    final accountId = await _requiredAccountId();
+    final database = await _database;
+    final rows = await database.query(
+      'transfers',
+      where: 'account_id = ? AND pending_action IS NOT NULL AND retry_at <= ?',
+      whereArgs: [accountId, DateTime.now().millisecondsSinceEpoch],
+      orderBy: 'updated_at ASC',
+    );
+    for (final row in rows) {
+      try {
+        final action = row['pending_action'] as String;
+        final localId = row['local_id'] as String;
+        final remoteId = row['remote_id'] as String?;
+        http.Response response;
+        if (action == 'delete') {
+          if (remoteId != null) {
+            response = await _request(
+              (token) => http
+                  .delete(_transferUri(remoteId), headers: _headers(token))
+                  .timeout(ApiConfig.requestTimeout),
+            );
+            if (response.statusCode >= 300 && response.statusCode != 404) {
+              _check(response);
+            }
+          }
+          await database.update(
+            'transfers',
+            {'pending_action': null, 'attempts': 0, 'retry_at': 0},
+            where: 'account_id = ? AND local_id = ?',
+            whereArgs: [accountId, localId],
+          );
+          continue;
+        }
+
+        final payload = await _decrypt(row['encrypted_payload'] as String);
+        payload.remove('id');
+        payload.remove('reversedAt');
+        payload.remove('deletedAt');
+        if (action == 'reverse') {
+          if (remoteId != null) {
+            response = await _request(
+              (token) => http
+                  .post(
+                    _transferUri('$remoteId/reverse'),
+                    headers: _headers(token),
+                  )
+                  .timeout(ApiConfig.requestTimeout),
+            );
+          } else {
+            payload['clientId'] = localId;
+            response = await _request(
+              (token) => http
+                  .post(
+                    _transferUri(''),
+                    headers: _headers(token),
+                    body: jsonEncode(payload),
+                  )
+                  .timeout(ApiConfig.requestTimeout),
+            );
+            final created = _check(response) as Map;
+            response = await _request(
+              (token) => http
+                  .post(
+                    _transferUri('${created['_id']}/reverse'),
+                    headers: _headers(token),
+                  )
+                  .timeout(ApiConfig.requestTimeout),
+            );
+          }
+        } else if (remoteId == null) {
+          payload['clientId'] = localId;
+          response = await _request(
+            (token) => http
+                .post(
+                  _transferUri(''),
+                  headers: _headers(token),
+                  body: jsonEncode(payload),
+                )
+                .timeout(ApiConfig.requestTimeout),
+          );
+        } else {
+          payload['baseVersion'] = row['server_version'];
+          response = await _request(
+            (token) => http
+                .put(
+                  _transferUri(remoteId),
+                  headers: _headers(token),
+                  body: jsonEncode(payload),
+                )
+                .timeout(ApiConfig.requestTimeout),
+          );
+        }
+
+        final remote = _check(response) as Map;
+        final updatedPayload = Map<String, Object?>.from(remote)
+          ..['id'] = localId;
+        await database.update(
+          'transfers',
+          {
+            'remote_id': remote['_id'] as String,
+            'server_version': (remote['version'] as num?)?.toInt() ?? 1,
+            'encrypted_payload': await _encrypt(updatedPayload),
+            'deleted': remote['deletedAt'] == null ? 0 : 1,
+            'pending_action': null,
+            'attempts': 0,
+            'retry_at': 0,
+            'updated_at': DateTime.now().toUtc().toIso8601String(),
+          },
+          where: 'account_id = ? AND local_id = ? AND updated_at = ?',
+          whereArgs: [accountId, localId, row['updated_at']],
+        );
+      } catch (error) {
+        final attempts = (row['attempts'] as int) + 1;
+        final delaySeconds =
+            min(3600, 5 * pow(2, min(attempts - 1, 10)).toInt());
+        await database.update(
+          'transfers',
+          {
+            'attempts': attempts,
+            'retry_at': DateTime.now()
+                .add(Duration(seconds: delaySeconds))
+                .millisecondsSinceEpoch,
+          },
+          where: 'account_id = ? AND local_id = ?',
+          whereArgs: [accountId, row['local_id']],
+        );
+        nextRetryAt = DateTime.now().add(Duration(seconds: delaySeconds));
+        rethrow;
+      }
+    }
+  }
+
+  Future<void> _pullRemoteTransfers() async {
+    final accountId = await _requiredAccountId();
+    final response = await _request(
+      (token) => http
+          .get(_transferUri('', sync: true), headers: _headers(token))
+          .timeout(ApiConfig.requestTimeout),
+    );
+    final remoteTransfers = _check(response) as List;
+    final database = await _database;
+    for (final value in remoteTransfers) {
+      final remote = Map<String, Object?>.from(value as Map);
+      final remoteId = remote['_id'] as String;
+      final localId = remote['clientId'] as String? ?? remoteId;
+      final rows = await database.query(
+        'transfers',
+        columns: ['pending_action'],
+        where: 'account_id = ? AND local_id = ?',
+        whereArgs: [accountId, localId],
+        limit: 1,
+      );
+      if (rows.isNotEmpty && rows.first['pending_action'] != null) continue;
+      remote['id'] = localId;
+      await database.insert(
+        'transfers',
+        {
+          'local_id': localId,
+          'account_id': accountId,
+          'remote_id': remoteId,
+          'server_version': (remote['version'] as num?)?.toInt() ?? 1,
+          'encrypted_payload': await _encrypt(remote),
+          'deleted': remote['deletedAt'] == null ? 0 : 1,
+          'pending_action': null,
+          'attempts': 0,
+          'retry_at': 0,
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+  }
+
   Future<http.Response> _request(
     Future<http.Response> Function(String token) request,
   ) async {
@@ -473,6 +909,11 @@ class FinanceDatabase {
 
   Uri _movementUri(String id, {bool sync = false}) {
     final uri = ApiConfig.endpoint('/api/movements${id.isEmpty ? '' : '/$id'}');
+    return sync ? uri.replace(queryParameters: {'sync': 'true'}) : uri;
+  }
+
+  Uri _transferUri(String id, {bool sync = false}) {
+    final uri = ApiConfig.endpoint('/api/transfers${id.isEmpty ? '' : '/$id'}');
     return sync ? uri.replace(queryParameters: {'sync': 'true'}) : uri;
   }
 
