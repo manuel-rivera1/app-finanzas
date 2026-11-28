@@ -62,8 +62,12 @@ class _MovementScreenState extends State<MovementScreen> {
       ]);
       if (!mounted) return;
       setState(() {
-        accounts = results[0];
-        cards = results[1];
+        accounts = results[0]
+            .where((record) => _isAvailableFinancialRecord(record, accountId))
+            .toList();
+        cards = results[1]
+            .where((record) => _isAvailableFinancialRecord(record, cardId))
+            .toList();
         categories.addAll(
           results[2]
               .map((item) => (item['data'] as Map)['name'] as String)
@@ -75,6 +79,29 @@ class _MovementScreenState extends State<MovementScreen> {
         setState(() => optionsError = 'Opciones no sincronizadas: $error');
       }
     }
+  }
+
+  bool _isAvailableFinancialRecord(
+    Map<String, Object?> record,
+    String? selectedId,
+  ) {
+    final data = Map<String, Object?>.from(record['data'] as Map);
+    return data['archived'] != true || record['_id'] == selectedId;
+  }
+
+  String _financialRecordLabel(Map<String, Object?> record) {
+    final data = Map<String, Object?>.from(record['data'] as Map);
+    final alias = data['alias'] as String?;
+    final name = alias?.isNotEmpty == true
+        ? alias!
+        : data['name'] as String? ?? 'Cuenta';
+    final institution = switch (data['institution']) {
+      'nequi' => 'Nequi',
+      'bancolombia' => 'Bancolombia',
+      'nu' => 'Nu Colombia',
+      _ => '',
+    };
+    return institution.isEmpty ? name : '$institution · $name';
   }
 
   @override
@@ -136,7 +163,7 @@ class _MovementScreenState extends State<MovementScreen> {
                   for (final account in accounts)
                     DropdownMenuItem(
                       value: account['_id'] as String,
-                      child: Text((account['data'] as Map)['name'] as String),
+                      child: Text(_financialRecordLabel(account)),
                     ),
                 ],
                 onChanged: (value) => setState(
@@ -152,7 +179,7 @@ class _MovementScreenState extends State<MovementScreen> {
                   for (final card in cards)
                     DropdownMenuItem(
                       value: card['_id'] as String,
-                      child: Text((card['data'] as Map)['name'] as String),
+                      child: Text(_financialRecordLabel(card)),
                     ),
                 ],
                 onChanged: (value) => setState(

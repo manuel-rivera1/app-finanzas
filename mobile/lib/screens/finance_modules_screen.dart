@@ -12,6 +12,8 @@ class _FieldDefinition {
   final String key;
   final String label;
   final bool numeric;
+  final bool optional;
+  final int? maxLength;
   final List<String> options;
   final String? defaultValue;
 
@@ -19,6 +21,8 @@ class _FieldDefinition {
     this.key,
     this.label, {
     this.numeric = false,
+    this.optional = false,
+    this.maxLength,
     this.options = const [],
     this.defaultValue,
   });
@@ -34,7 +38,7 @@ class FinanceModulesScreen extends StatefulWidget {
 class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
   static const _modules = <String, String>{
     'category': 'Categorías',
-    'account': 'Cuentas',
+    'account': 'Mis cuentas',
     'card': 'Tarjetas',
     'budget': 'Presupuestos',
     'goal': 'Metas',
@@ -54,12 +58,30 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
       ),
     ],
     'account': [
-      const _FieldDefinition('name', 'Nombre'),
+      const _FieldDefinition('name', 'Nombre del producto', maxLength: 80),
+      const _FieldDefinition(
+        'alias',
+        'Alias (opcional)',
+        optional: true,
+        maxLength: 80,
+      ),
+      const _FieldDefinition(
+        'institution',
+        'Entidad',
+        options: ['other', 'nequi', 'bancolombia', 'nu'],
+        defaultValue: 'other',
+      ),
       const _FieldDefinition(
         'kind',
         'Tipo',
-        options: ['cash', 'checking', 'savings', 'other'],
+        options: ['cash', 'checking', 'savings', 'debit', 'wallet', 'other'],
         defaultValue: 'cash',
+      ),
+      const _FieldDefinition(
+        'last4',
+        'Últimos cuatro dígitos (opcional)',
+        optional: true,
+        maxLength: 4,
       ),
       const _FieldDefinition(
         'initialBalance',
@@ -67,9 +89,44 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
         numeric: true,
         defaultValue: '0',
       ),
+      const _FieldDefinition(
+        'verifiedBalance',
+        'Saldo bancario verificado (opcional)',
+        numeric: true,
+        optional: true,
+      ),
+      const _FieldDefinition(
+        'verifiedOn',
+        'Fecha de verificación (AAAA-MM-DD)',
+        optional: true,
+      ),
+      const _FieldDefinition(
+        'archived',
+        'Estado',
+        options: ['false', 'true'],
+        defaultValue: 'false',
+      ),
     ],
     'card': [
-      const _FieldDefinition('name', 'Nombre'),
+      const _FieldDefinition('name', 'Nombre del producto', maxLength: 80),
+      const _FieldDefinition(
+        'alias',
+        'Alias (opcional)',
+        optional: true,
+        maxLength: 80,
+      ),
+      const _FieldDefinition(
+        'institution',
+        'Entidad',
+        options: ['other', 'nequi', 'bancolombia', 'nu'],
+        defaultValue: 'other',
+      ),
+      const _FieldDefinition(
+        'last4',
+        'Últimos cuatro dígitos (opcional)',
+        optional: true,
+        maxLength: 4,
+      ),
       const _FieldDefinition(
         'creditLimit',
         'Cupo (COP)',
@@ -87,6 +144,12 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
         'Día de pago',
         numeric: true,
         defaultValue: '1',
+      ),
+      const _FieldDefinition(
+        'archived',
+        'Estado',
+        options: ['false', 'true'],
+        defaultValue: 'false',
       ),
     ],
     'budget': [
@@ -165,6 +228,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
   bool _loading = true;
   String? _error;
   bool? _notificationsAllowed;
+  bool _showArchivedAccounts = false;
   DateTime _calendarDate = DateTime.now();
   final _fare = TextEditingController();
   final _tripsPerDay = TextEditingController();
@@ -242,6 +306,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
       final now = DateTime.now();
       for (final record in _records['card'] ?? []) {
         final data = Map<String, Object?>.from(record['data'] as Map);
+        if (data['archived'] == true) continue;
         final dueDay = (data['dueDay'] as num).toInt();
         final used = finance.movements
             .where((movement) =>
@@ -356,6 +421,31 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
         child: ListView(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
           children: [
+            if (type == 'account') _accountsSummary(),
+            if (type == 'account')
+              const Card(
+                child: ListTile(
+                  leading: Icon(Icons.privacy_tip_outlined),
+                  title: Text('Integración bancaria pendiente de validar'),
+                  subtitle: Text(
+                    'Los formatos de notificación de Nequi, Mi Bancolombia y '
+                    'Nu no se han probado en un dispositivo real. No se '
+                    'capturan notificaciones ni se crean movimientos automáticamente.',
+                  ),
+                ),
+              ),
+            if (type == 'account' || type == 'card')
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(
+                  type == 'account'
+                      ? 'Mostrar cuentas archivadas'
+                      : 'Mostrar tarjetas archivadas',
+                ),
+                value: _showArchivedAccounts,
+                onChanged: (value) =>
+                    setState(() => _showArchivedAccounts = value),
+              ),
             Align(
               alignment: Alignment.centerRight,
               child: FilledButton.icon(
@@ -364,19 +454,75 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                 label: Text('Agregar ${_modules[type]!.toLowerCase()}'),
               ),
             ),
-            if ((_records[type] ?? []).isEmpty)
+            if (_visibleRecords(type).isEmpty)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 36),
                 child: Text(
-                  'Aún no tienes ${_modules[type]!.toLowerCase()} registrados.',
+                  _showArchivedAccounts && (type == 'account' || type == 'card')
+                      ? 'No hay registros en esta vista.'
+                      : 'Aún no tienes ${_modules[type]!.toLowerCase()} registrados.',
                   textAlign: TextAlign.center,
                 ),
               ),
-            for (final record in _records[type] ?? [])
+            for (final record in _visibleRecords(type))
               _recordTile(type, record),
           ],
         ),
       );
+
+  List<Map<String, Object?>> _visibleRecords(String type) =>
+      (_records[type] ?? []).where((record) {
+        if (type != 'account' && type != 'card') return true;
+        final data = Map<String, Object?>.from(record['data'] as Map);
+        return (data['archived'] == true) == _showArchivedAccounts;
+      }).toList();
+
+  Widget _accountsSummary() {
+    final finance = context.watch<FinanceProvider>();
+    var totalBalance = 0;
+    for (final account in _records['account'] ?? []) {
+      final data = Map<String, Object?>.from(account['data'] as Map);
+      if (data['archived'] == true) continue;
+      totalBalance += (data['initialBalance'] as num?)?.toInt() ?? 0;
+      totalBalance += finance.movements
+          .where((movement) => movement.accountId == account['_id'])
+          .fold<int>(
+            0,
+            (sum, movement) =>
+                sum + (movement.income ? movement.amount : -movement.amount),
+          );
+    }
+    var availableCredit = 0;
+    for (final card in _records['card'] ?? []) {
+      final data = Map<String, Object?>.from(card['data'] as Map);
+      if (data['archived'] == true) continue;
+      final used = finance.movements
+          .where(
+              (movement) => movement.cardId == card['_id'] && !movement.income)
+          .fold<int>(0, (sum, movement) => sum + movement.amount);
+      availableCredit += (data['creditLimit'] as num?)?.toInt() ?? 0;
+      availableCredit -= used;
+    }
+    final linkedMovementCount = finance.movements
+        .where(
+            (movement) => movement.accountId != null || movement.cardId != null)
+        .length;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Mis cuentas', style: Theme.of(context).textTheme.titleLarge),
+            const SizedBox(height: 12),
+            Text('Saldo calculado: ${money(totalBalance)}'),
+            Text('Cupo disponible estimado: ${money(availableCredit)}'),
+            Text('Movimientos vinculados: $linkedMovementCount'),
+          ],
+        ),
+      ),
+    );
+  }
 
   Widget _recordTile(String type, Map<String, Object?> record) {
     final data = Map<String, Object?>.from(record['data'] as Map);
@@ -389,24 +535,52 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
         spending += movement.amount;
       }
     }
-    final title = data['name'] as String? ??
-        data['displayName'] as String? ??
-        _modules[type]!;
+    final alias = data['alias'] as String?;
+    final title = alias?.isNotEmpty == true
+        ? alias!
+        : data['name'] as String? ??
+            data['displayName'] as String? ??
+            _modules[type]!;
     final details = <String>[];
+    final institution = data['institution'] as String?;
+    if (institution != null && institution != 'other') {
+      details.add(_institutionLabel(institution));
+    }
+    final last4 = data['last4'] as String?;
+    if (last4 != null && last4.isNotEmpty) details.add('•••• $last4');
     if (type == 'account') {
-      final balance = (data['initialBalance'] as num).toInt() +
-          finance.movements
-              .where((movement) => movement.accountId == record['_id'])
-              .fold<int>(
-                0,
-                (sum, movement) =>
-                    sum +
-                    (movement.income ? movement.amount : -movement.amount),
-              );
-      details.add('Saldo: ${money(balance)}');
+      final linkedMovements = finance.movements
+          .where((movement) => movement.accountId == record['_id'])
+          .toList();
+      final initialBalance = (data['initialBalance'] as num?)?.toInt() ?? 0;
+      final calculatedBalance = initialBalance +
+          linkedMovements.fold<int>(
+            0,
+            (sum, movement) =>
+                sum + (movement.income ? movement.amount : -movement.amount),
+          );
+      details.add('Saldo inicial: ${money(initialBalance)}');
+      details.add('Saldo calculado: ${money(calculatedBalance)}');
+      if (data['verifiedBalance'] is num) {
+        final verified = (data['verifiedBalance'] as num).toInt();
+        final verifiedOn = data['verifiedOn'] as String? ?? '';
+        details.add(
+          'Saldo verificado: ${money(verified)}'
+          '${verifiedOn.isEmpty ? '' : ' ($verifiedOn)'}',
+        );
+        details.add('Diferencia: ${money(verified - calculatedBalance)}');
+      }
+      details.add('Movimientos: ${linkedMovements.length}');
+      if (data['archived'] == true) details.add('Archivada');
     }
     if (type == 'card') {
+      final creditLimit = (data['creditLimit'] as num?)?.toInt() ?? 0;
+      details.add('Cupo: ${money(creditLimit)}');
+      details.add('Disponible estimado: ${money(creditLimit - spending)}');
       details.add('Uso registrado: ${money(spending)}');
+      details.add('Corte: día ${data['closingDay']}');
+      details.add('Pago: día ${data['dueDay']}');
+      if (data['archived'] == true) details.add('Archivada');
     }
     if (type == 'budget') {
       final startDate = DateTime.parse(data['startsOn'] as String);
@@ -446,7 +620,19 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
       }
     }
     for (final entry in data.entries) {
-      if (entry.key == 'name' ||
+      if (const {
+            'name',
+            'alias',
+            'institution',
+            'last4',
+            'archived',
+            'verifiedOn',
+            'verifiedBalance',
+            'initialBalance',
+            'creditLimit',
+            'closingDay',
+            'dueDay',
+          }.contains(entry.key) ||
           entry.value == null ||
           entry.value.toString().isEmpty) {
         continue;
@@ -454,7 +640,6 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
       final value = switch (entry.key) {
         'amount' ||
         'initialBalance' ||
-        'creditLimit' ||
         'targetAmount' ||
         'savedAmount' ||
         'totalAmount' ||
@@ -469,21 +654,131 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
     }
     return Card(
       child: ListTile(
-        leading: Icon(_moduleIcon(type)),
+        onTap: type == 'account' || type == 'card'
+            ? () => _showMovements(type, record, title)
+            : null,
+        leading: CircleAvatar(
+          backgroundColor:
+              _institutionColor(institution).withValues(alpha: 0.18),
+          child: Icon(
+            _institutionIcon(institution, type),
+            color: _institutionColor(institution),
+          ),
+        ),
         title: Text(title),
-        subtitle: Text(details.join(' · ')),
+        subtitle: Text(
+          details.join(' · '),
+          maxLines: 3,
+          overflow: TextOverflow.ellipsis,
+        ),
         trailing: PopupMenuButton<String>(
           onSelected: (action) {
             if (action == 'edit') _edit(type, record);
             if (action == 'delete') _delete(type, record);
+            if (action == 'archive') _setArchived(type, record, true);
+            if (action == 'activate') _setArchived(type, record, false);
           },
-          itemBuilder: (_) => const [
-            PopupMenuItem(value: 'edit', child: Text('Editar')),
-            PopupMenuItem(value: 'delete', child: Text('Eliminar')),
+          itemBuilder: (_) => [
+            const PopupMenuItem(value: 'edit', child: Text('Editar')),
+            if (type == 'account' || type == 'card')
+              PopupMenuItem(
+                value: data['archived'] == true ? 'activate' : 'archive',
+                child:
+                    Text(data['archived'] == true ? 'Reactivar' : 'Archivar'),
+              ),
+            const PopupMenuItem(value: 'delete', child: Text('Eliminar')),
           ],
         ),
       ),
     );
+  }
+
+  Future<void> _showMovements(
+    String type,
+    Map<String, Object?> record,
+    String title,
+  ) async {
+    final finance = context.read<FinanceProvider>();
+    final id = record['_id'];
+    final movements = finance.movements
+        .where((movement) => type == 'account'
+            ? movement.accountId == id
+            : movement.cardId == id)
+        .toList()
+      ..sort((left, right) => right.date.compareTo(left.date));
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(context).size.height * 0.72,
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.all(16),
+                child: Text(
+                  'Movimientos · $title',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+              ),
+              Expanded(
+                child: movements.isEmpty
+                    ? const Center(
+                        child: Text('No hay movimientos vinculados todavía.'),
+                      )
+                    : ListView.builder(
+                        itemCount: movements.length,
+                        itemBuilder: (context, index) {
+                          final movement = movements[index];
+                          return ListTile(
+                            title: Text(movement.title),
+                            subtitle: Text(
+                              '${movement.category} · '
+                              '${movement.date.day.toString().padLeft(2, '0')}/'
+                              '${movement.date.month.toString().padLeft(2, '0')}/'
+                              '${movement.date.year}',
+                            ),
+                            trailing: Text(
+                              '${movement.income ? '+' : '-'}${money(movement.amount)}',
+                              style: TextStyle(
+                                color:
+                                    movement.income ? Colors.green : Colors.red,
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _setArchived(
+    String type,
+    Map<String, Object?> record,
+    bool archived,
+  ) async {
+    try {
+      final data = Map<String, Object?>.from(record['data'] as Map)
+        ..['archived'] = archived;
+      await context.read<FinanceProvider>().db.saveRecord(
+            type,
+            id: record['_id'] as String?,
+            data: data,
+          );
+      await _load();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('No se pudo actualizar: ${apiErrorMessage(error)}'),
+          ),
+        );
+      }
+    }
   }
 
   Widget _calendarTab() {
@@ -514,6 +809,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
     }
     for (final record in _records['card'] ?? []) {
       final data = Map<String, Object?>.from(record['data'] as Map);
+      if (data['archived'] == true) continue;
       final dueDay = (data['dueDay'] as num?)?.toInt();
       if (dueDay != null) {
         final lastDay = DateTime(
@@ -675,7 +971,11 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                                 .map(
                                   (option) => DropdownMenuItem(
                                     value: option,
-                                    child: Text(_kindLabel(option)),
+                                    child: Text(
+                                      field.key == 'institution'
+                                          ? _institutionLabel(option)
+                                          : _kindLabel(option),
+                                    ),
                                   ),
                                 )
                                 .toList(),
@@ -690,6 +990,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                         else
                           TextFormField(
                             controller: controllers[field.key],
+                            maxLength: field.maxLength,
                             keyboardType: field.numeric
                                 ? TextInputType.number
                                 : TextInputType.text,
@@ -699,6 +1000,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                             ),
                             validator: (value) {
                               final text = value?.trim() ?? '';
+                              if (field.optional && text.isEmpty) return null;
                               if (field.numeric) {
                                 final parsed = int.tryParse(text);
                                 if (parsed == null || parsed < 0) {
@@ -706,18 +1008,47 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                                 }
                               }
                               if (field.key == 'name' &&
-                                  (text.isEmpty || text.length > 120)) {
+                                  (text.isEmpty ||
+                                      text.length > (field.maxLength ?? 120))) {
                                 return 'Ingresa un nombre válido';
+                              }
+                              if (field.maxLength != null &&
+                                  text.length > field.maxLength!) {
+                                return 'Máximo ${field.maxLength} caracteres';
+                              }
+                              if (field.key == 'last4' &&
+                                  !RegExp(r'^\d{4}$').hasMatch(text)) {
+                                return 'Ingresa exactamente cuatro dígitos';
                               }
                               if (field.key == 'category' && text.isEmpty) {
                                 return 'Ingresa una categoría';
                               }
                               if (field.key == 'startsOn' ||
-                                  field.key == 'nextDate') {
+                                  field.key == 'nextDate' ||
+                                  (field.key == 'verifiedOn' &&
+                                      text.isNotEmpty)) {
                                 if (!RegExp(r'^\d{4}-\d{2}-\d{2}$')
                                     .hasMatch(text)) {
                                   return 'Usa el formato AAAA-MM-DD';
                                 }
+                              }
+                              if (field.key == 'verifiedBalance' &&
+                                  text.isNotEmpty &&
+                                  (controllers['verifiedOn']
+                                          ?.text
+                                          .trim()
+                                          .isEmpty ??
+                                      true)) {
+                                return 'Indica la fecha de verificación';
+                              }
+                              if (field.key == 'verifiedOn' &&
+                                  text.isNotEmpty &&
+                                  (controllers['verifiedBalance']
+                                          ?.text
+                                          .trim()
+                                          .isEmpty ??
+                                      true)) {
+                                return 'Indica el saldo verificado';
                               }
                               return null;
                             },
@@ -749,16 +1080,20 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                           for (final field in _fields[type]!) {
                             if (field.options.isNotEmpty) {
                               final value = selections[field.key]!;
-                              data[field.key] = field.key == 'enabled'
+                              data[field.key] = field.key == 'enabled' ||
+                                      field.key == 'archived'
                                   ? value == 'true'
                                   : value;
                             } else if (field.numeric) {
+                              final text = controllers[field.key]!.text.trim();
+                              if (field.optional && text.isEmpty) continue;
                               data[field.key] = int.parse(
-                                controllers[field.key]!.text.trim(),
+                                text,
                               );
                             } else {
-                              data[field.key] =
-                                  controllers[field.key]!.text.trim();
+                              final text = controllers[field.key]!.text.trim();
+                              if (field.optional && text.isEmpty) continue;
+                              data[field.key] = text;
                             }
                           }
                           await context.read<FinanceProvider>().db.saveRecord(
@@ -843,10 +1178,35 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
         'cash' => 'Efectivo',
         'checking' => 'Cuenta corriente',
         'savings' => 'Ahorros',
-        'other' => 'Otra',
+        'debit' => 'Tarjeta débito',
+        'wallet' => 'Billetera digital',
+        'other' => 'Otro',
         'true' => 'Activo',
         'false' => 'Inactivo',
         _ => value,
+      };
+
+  String _institutionLabel(String value) => switch (value) {
+        'nequi' => 'Nequi',
+        'bancolombia' => 'Bancolombia',
+        'nu' => 'Nu Colombia',
+        'other' => 'Otra / sin entidad',
+        _ => value,
+      };
+
+  Color _institutionColor(String? institution) => switch (institution) {
+        'nequi' => Colors.purple,
+        'bancolombia' => Colors.amber.shade700,
+        'nu' => Colors.deepPurple,
+        _ => Theme.of(context).colorScheme.primary,
+      };
+
+  IconData _institutionIcon(String? institution, String type) =>
+      switch (institution) {
+        'nequi' => Icons.account_balance_wallet_outlined,
+        'bancolombia' => Icons.account_balance_outlined,
+        'nu' => Icons.credit_card_outlined,
+        _ => _moduleIcon(type),
       };
 
   String _periodLabel(String value) => switch (value) {

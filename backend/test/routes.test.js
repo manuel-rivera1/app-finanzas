@@ -439,3 +439,111 @@ test('finance modules validate inputs and scope reads by owner and type', async 
     FinanceItem.find = originalFind;
   }
 });
+
+test('bank account and card metadata is validated without accepting full card numbers', async () => {
+  const originalCreate = FinanceItem.create;
+  const documents = [];
+  FinanceItem.create = async document => {
+    documents.push(document);
+    return { _id: `finance-${documents.length}`, ...document };
+  };
+
+  const app = express();
+  app.use(express.json(), requireAuth, financeRoutes);
+  try {
+    await withServer(app, async baseUrl => {
+      const headers = {
+        Authorization: `Bearer ${createAccessToken('507f1f77bcf86cd799439011')}`,
+        'Content-Type': 'application/json',
+      };
+      const account = await fetch(`${baseUrl}/account`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          data: {
+            name: 'Ahorros',
+            alias: 'Gastos diarios',
+            institution: 'bancolombia',
+            kind: 'savings',
+            initialBalance: 250000,
+            last4: '1234',
+            verifiedBalance: 240000,
+            verifiedOn: '2026-02-01',
+            archived: false,
+          },
+        }),
+      });
+      const invalidCardNumber = await fetch(`${baseUrl}/card`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          data: {
+            name: 'Tarjeta no permitida',
+            creditLimit: 100000,
+            closingDay: 1,
+            dueDay: 10,
+            cardNumber: '4111111111111111',
+          },
+        }),
+      });
+      const invalidLast4 = await fetch(`${baseUrl}/account`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          data: {
+            name: 'Ahorros',
+            kind: 'savings',
+            initialBalance: 0,
+            last4: '12345',
+          },
+        }),
+      });
+      const invalidReconciliation = await fetch(`${baseUrl}/account`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          data: {
+            name: 'Ahorros',
+            kind: 'savings',
+            initialBalance: 0,
+            verifiedBalance: 1000,
+          },
+        }),
+      });
+      const card = await fetch(`${baseUrl}/card`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          data: {
+            name: 'Tarjeta Nu',
+            institution: 'nu',
+            creditLimit: 1000000,
+            closingDay: 15,
+            dueDay: 25,
+            last4: '5678',
+            archived: true,
+          },
+        }),
+      });
+
+      assert.equal(account.status, 201);
+      assert.equal(invalidCardNumber.status, 400);
+      assert.equal(invalidLast4.status, 400);
+      assert.equal(invalidReconciliation.status, 400);
+      assert.equal(card.status, 201);
+      assert.equal(documents.length, 2);
+      assert.equal(
+        documents.every(
+          document => document.userId === '507f1f77bcf86cd799439011',
+        ),
+        true,
+      );
+      assert.equal(
+        JSON.stringify(documents).includes('fullCardNumber'),
+        false,
+      );
+    });
+  } finally {
+    FinanceItem.create = originalCreate;
+  }
+});

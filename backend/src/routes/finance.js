@@ -21,16 +21,61 @@ const date = value =>
   /^\d{4}-\d{2}-\d{2}$/.test(value) &&
   !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) &&
   new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+const institutions = ['other', 'nequi', 'bancolombia', 'nu'];
+const optionalAlias = data =>
+  data.alias === undefined ||
+  data.alias === '' ||
+  nonEmpty(data.alias, 80);
+const optionalInstitution = data =>
+  data.institution === undefined || institutions.includes(data.institution);
+const optionalLast4 = data =>
+  data.last4 === undefined ||
+  data.last4 === '' ||
+  (typeof data.last4 === 'string' && /^\d{4}$/.test(data.last4));
+const optionalArchived = data =>
+  data.archived === undefined || typeof data.archived === 'boolean';
+const onlyKeys = (data, allowed) =>
+  Object.keys(data).every(key => allowed.includes(key));
 
 const validators = {
   category: data =>
     nonEmpty(data.name, 80) && ['income', 'expense', 'both'].includes(data.kind),
   account: data =>
+    onlyKeys(data, [
+      'name',
+      'alias',
+      'institution',
+      'kind',
+      'last4',
+      'initialBalance',
+      'verifiedBalance',
+      'verifiedOn',
+      'archived',
+    ]) &&
     nonEmpty(data.name, 80) &&
-    ['cash', 'checking', 'savings', 'other'].includes(data.kind) &&
+    ['cash', 'checking', 'savings', 'debit', 'wallet', 'other'].includes(data.kind) &&
     integer(data.initialBalance) &&
-    data.initialBalance >= 0,
+    data.initialBalance >= 0 &&
+    optionalAlias(data) &&
+    optionalInstitution(data) &&
+    optionalLast4(data) &&
+    optionalArchived(data) &&
+    (data.verifiedBalance === undefined ||
+      (integer(data.verifiedBalance) && data.verifiedBalance >= 0)) &&
+    (data.verifiedBalance === undefined
+      ? data.verifiedOn === undefined || data.verifiedOn === ''
+      : date(data.verifiedOn)),
   card: data =>
+    onlyKeys(data, [
+      'name',
+      'alias',
+      'institution',
+      'last4',
+      'creditLimit',
+      'closingDay',
+      'dueDay',
+      'archived',
+    ]) &&
     nonEmpty(data.name, 80) &&
     integer(data.creditLimit) &&
     data.creditLimit >= 0 &&
@@ -39,7 +84,11 @@ const validators = {
     data.closingDay <= 31 &&
     Number.isInteger(data.dueDay) &&
     data.dueDay >= 1 &&
-    data.dueDay <= 31,
+    data.dueDay <= 31 &&
+    optionalAlias(data) &&
+    optionalInstitution(data) &&
+    optionalLast4(data) &&
+    optionalArchived(data),
   budget: data =>
     nonEmpty(data.name, 120) &&
     integer(data.amount) &&

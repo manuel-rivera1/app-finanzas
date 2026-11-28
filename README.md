@@ -51,7 +51,12 @@ Para instalar la primera versión, copia el APK al teléfono y ábrelo, habilita
 - SQLite local cifra el contenido financiero con AES-GCM; los tokens y la clave local se guardan en Android Keystore mediante almacenamiento seguro.
 - Ingresos/gastos se registran offline. Una cola durable reintenta con claves idempotentes; el servidor conserva versiones en conflicto y elige una versión activa determinista. Los cambios descartados de la selección activa permanecen en el archivo de conflictos bajo la cuenta del usuario.
 - Categorías, cuentas y efectivo, tarjetas, presupuestos mensuales/quincenales, metas, deudas y gastos recurrentes. El formulario permite asociar movimientos a cuentas y tarjetas.
+- En "Mis cuentas" se pueden registrar varias cuentas y tarjetas por entidad, agregar alias y solo los últimos cuatro dígitos, archivarlas y consultar sus movimientos. El saldo calculado se muestra separado del saldo bancario verificado y de su fecha de conciliación.
 - Dashboard por períodos, calendario de pagos, calculadora de transporte, reportes PDF/XLSX y recordatorios locales de pagos.
 - Los ingresos, saldos, límites, categorías, fechas y demás valores se ingresan por usuario. El código no establece salarios, pensiones ni gastos personales.
+
+## Integración bancaria Android
+
+Se identificaron en las fichas oficiales de Google Play los paquetes de Nequi (`com.nequi.MobileApp`), Mi Bancolombia (`co.com.bancolombia.personas.superapp`) y Nu (`com.nu.production`). La identificación del paquete no significa que las notificaciones sean compatibles: la captura automática permanece desactivada porque no se han probado formatos reales ni parsers de cada entidad en un teléfono. No se solicitan permisos de acceso a notificaciones y no se guardan ni transmiten textos de notificaciones. Para habilitarla de forma segura primero se requiere validar muestras reales redactadas y probar los casos de autenticación, movimientos, duplicados y revocación del permiso en Android.
 
 Los movimientos antiguos sin `userId` se conservan en Atlas, pero no se muestran a ninguna cuenta nueva. No se migran sin respaldo validado y autorización explícita del propietario.
