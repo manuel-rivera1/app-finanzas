@@ -35,7 +35,8 @@ class GoalEntry {
   final bool pending;
   final bool conflicted;
 
-  bool get affectsBalance => supersededAt == null && reversedAt == null;
+  bool get affectsBalance =>
+      supersededAt == null && reversedAt == null && !conflicted;
 
   Map<String, Object?> toMap() => {
         'id': id,

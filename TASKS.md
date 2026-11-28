@@ -18,8 +18,8 @@ Valores permitidos: **PENDIENTE**, **EN PROGRESO**, **IMPLEMENTADO**, **PROBADO*
 
 | Bloque/tarea | Modelo | Backend/API | Persistencia | Interfaz | Validaciones | Pruebas | Integración / física |
 |---|---|---|---|---|---|---|---|
-| 2. Metas avanzadas y aportes/retiros/reservas/hitos | EN PROGRESO: modelo, ledger y reserva por cuenta | PROBADO: ledger transaccional y reserva validada por saldo | EN PROGRESO: SQLite cifrada para aportes/retiros y reservas; edición/reversión offline pendientes | EN PROGRESO: detalle, historial, edición/reversión y reservas local-first | PROBADO: atomicidad, idempotencia, saldo disponible y límites de reserva en réplica de pruebas | PROBADO: backend e integración aislada; 21 Flutter tests/analyze | Pendiente validar UI visualmente; no requiere teléfono para continuar |
-| Ledger de aportes/retiros a metas | PROBADO: `GoalEntry` con versiones, ediciones compensatorias y reversión auditable | IMPLEMENTADO: GET/POST/PUT/reverse autenticados y por usuario | EN PROGRESO: cola cifrada para aportes/retiros nuevos; edición/reversión offline pendiente | EN PROGRESO: detalle, registro, historial, edición y reversión online | PROBADO: idempotencia, saldo insuficiente, edición/reversión, aislamiento y retiros concurrentes | PROBADO: 7 pruebas unitarias y una integración MongoDB efímera; 17 pruebas Flutter/analyze | PROBADO: ruta desplegada en Render; no se escribieron datos de producción |
+| 2. Metas avanzadas y aportes/retiros/reservas/hitos | EN PROGRESO: modelo, ledger y reserva por cuenta | PROBADO: ledger transaccional y reserva validada por saldo | EN PROGRESO: SQLite cifrada para ledger y reservas; pendiente verificar sincronización HTTP y reinicio | EN PROGRESO: detalle, historial, edición/reversión y reservas local-first | PROBADO: atomicidad, idempotencia, saldo disponible y límites de reserva en réplica de pruebas | PROBADO: backend e integración aislada; 21 Flutter tests/analyze | Pendiente validar UI visualmente; no requiere teléfono para continuar |
+| Ledger de aportes/retiros a metas | PROBADO: `GoalEntry` con versiones, ediciones compensatorias y reversión auditable | IMPLEMENTADO: GET/POST/PUT/reverse autenticados y por usuario | EN PROGRESO: cola cifrada para aportes, retiros, edición y reversión; sincronización HTTP aún por probar con servidor simulado | EN PROGRESO: detalle, historial, edición/reversión online/offline y resolución explícita | PROBADO: idempotencia, saldo insuficiente, edición/reversión, aislamiento y retiros concurrentes | PROBADO: 7 pruebas unitarias y una integración MongoDB efímera; 21 Flutter tests/analyze | PROBADO: ruta desplegada en Render; no se escribieron datos de producción |
 | 3. Categorización y contactos financieros | PENDIENTE | PENDIENTE para sincronizar reglas/contactos | PENDIENTE | PENDIENTE para bandeja y preferencias | PENDIENTE: prioridad local, confianza y no inferir motivo | PENDIENTE | No requiere prueba bancaria física para reglas locales |
 | 4. Captura bancaria Android | PENDIENTE: parser/servicio/canal Kotlin | No se enviará texto de notificación al backend | PENDIENTE: cola local cifrada | PENDIENTE: consentimiento, estado, entidades individuales | PENDIENTE: allowlist, descarte de autenticación y datos sensibles | PENDIENTE: fixtures sintéticos claramente marcados | REQUIERE VALIDACIÓN FÍSICA antes de afirmar compatibilidad |
 | 5. Bandeja de revisión | PENDIENTE | PENDIENTE para sincronización de estado | PENDIENTE local cifrado | PENDIENTE: confirmar/editar/ignorar/vincular | PENDIENTE: pendiente no altera cuentas/estadísticas | PENDIENTE | REQUIERE VALIDACIÓN FÍSICA para notifications |
@@ -118,15 +118,16 @@ Valores permitidos: **PENDIENTE**, **EN PROGRESO**, **IMPLEMENTADO**, **PROBADO*
 - [ ] Añadir tipos, prioridad, estados, múltiples cuentas, reserva de dinero, aportes/retiros con historial y vinculación opcional a movimientos.
 - [x] Ledger backend transaccional de aportes/retiros, edición por reemplazo auditable y reversión compensatoria; saldo no se puede alterar con CRUD genérico.
 - [x] Validar transacciones, idempotencia y carreras de retiro contra MongoDB Replica Set efímero (`mongodb-memory-server`), aislado de producción.
-- [x] Integrar detalle de meta, historial y aportes/retiros en Flutter; edición/reversión se conectan al ledger remoto auditable.
-- [~] Sincronización offline local-first de nuevos aportes/retiros; aún falta edición/reversión offline y resolución explícita de entradas rechazadas.
+- [x] Integrar detalle de meta, historial, edición por reemplazo y reversión compensatoria en Flutter.
+- [x] Encolar cifrados offline aportes, retiros, ediciones y reversiones con ajuste local atómico; ofrecer reintento o descarte de cambios rechazados.
+- [~] Sincronización offline local-first implementada; falta validar reintentos HTTP contra servidor simulado y recuperación tras cierre/reinicio.
 - [x] Implementar reserva única por cuenta/meta en backend, validando propiedad, saldo calculado (saldo inicial + movimientos + transferencias), otras reservas y monto pendiente de la meta; liberación atómica y pruebas aisladas.
-- [~] Conectar creación/edición/liberación de reservas al detalle Flutter; funciona en línea, falta caché/cola offline.
+- [x] Conectar creación/edición/liberación de reservas al detalle Flutter; caché y cola offline cifrada con estados de sincronización.
 - [ ] Añadir hitos/submetas sin contar dos veces reservas, calendario y timeline de aportes.
 - [~] Completar escenarios alternativos, capacidad real de ahorro y viabilidad explicable; el simulador inicial por frecuencia ya existe.
 - [ ] Añadir seguimiento esperado/real, metas atrasadas/adelantadas, ordenamiento, filtros, búsqueda y notificaciones configurables.
 - [~] Añadir detalle de meta, progreso circular/lineal, animación y estados iniciales; faltan fotografías/ilustraciones locales y pulido visual completo.
-- [~] Garantizar con pruebas que la reserva no cambie saldos ni duplique movimientos y que se pueda liberar; falta definir conciliación automática de reservas con aportes/retiros.
+- [~] Garantizar con pruebas que la reserva no cambie saldos ni duplique movimientos y que se pueda liberar; falta conciliar reservas automáticamente al convertirlas en aportes/retiros.
 
 ### Fase 15 — Planificación, presupuestos y deudas
 - [~] Presupuestos mensuales/quincenales, categorías, deudas, recurrentes y recordatorios con datos configurados por usuario.
@@ -146,13 +147,13 @@ Valores permitidos: **PENDIENTE**, **EN PROGRESO**, **IMPLEMENTADO**, **PROBADO*
 - [ ] Prevenir dobles envíos en todos los flujos y ofrecer errores recuperables/localizados.
 
 ### Fase 18 — Offline completo
-- [~] Offline-first y sincronización solo para movimientos; la cola maneja idempotencia/conflictos de movimiento.
+- [~] Offline-first y sincronización para movimientos; colas adicionales de transferencias, ledger de metas y reservas.
 - [x] Cachear cifrados los registros financieros ya consultados y usar esa copia para lectura sin red con aviso explícito.
 - [x] Persistir y sincronizar transferencias con cola cifrada e idempotencia local.
-- [x] Persistir aportes/retiros nuevos de metas en cola SQLite cifrada, actualizar la caché del saldo en la misma transacción local y reconciliarla con servidor al sincronizar.
+- [x] Persistir aportes/retiros y sus ediciones/reversiones en cola SQLite cifrada; actualizar/restaurar la caché del saldo en transacciones locales.
 - [x] Añadir migración SQLite v7 y cola local cifrada de reservas por cuenta/meta, reintentos, estados de conflicto y resolución por reintento o descarte.
-- [x] Añadir pruebas SQLite FFI que ejecutan migración v4→v7 y verifican persistencia cifrada, estado offline, liberación y recuperación de conflicto de reservas.
-- [ ] Añadir resolución explícita de entradas de meta rechazadas y cola offline para edición/reversión.
+- [x] Añadir pruebas SQLite FFI que ejecutan migración v4→v7 y verifican persistencia cifrada, operaciones offline del ledger, reservas, liberación y resolución de conflictos.
+- [~] Resolver explícitamente entradas de meta rechazadas con reintento local o descarte y restauración local del original.
 - [ ] Implementar cola de escritura y sincronización de cuentas, categorías, presupuestos, metas/aportes, deudas, contactos/reglas, pendientes y preferencias.
 - [ ] Implementar migraciones, borrados/conflictos, reintentos acotados, indicadores y restauración en dispositivo nuevo.
 - [!] La ejecución en segundo plano depende de restricciones Android; documentar límites y probar revocaciones/reinicio físicamente.
@@ -216,4 +217,4 @@ Valores permitidos: **PENDIENTE**, **EN PROGRESO**, **IMPLEMENTADO**, **PROBADO*
 - [x] Crear pantalla de detalle de metas con progreso animado, simulador, proyección, registro local-first de aportes/retiros e historial con estados de sincronización.
 - [x] Añadir persistencia SQLite cifrada y cola idempotente para aportes/retiros nuevos; saldo de metas cacheado se ajusta atómicamente y se reconcilia tras sincronizar.
 - [x] Conectar edición por reemplazo y reversión compensatoria del ledger desde el detalle de meta; ambos requieren conexión y solo aceptan entradas ya sincronizadas.
-- [ ] Siguiente tarea: añadir cola offline para edición/reversión del ledger; después probar reintentos HTTP/reinicio y resolución SQLite de conflictos de transferencia.
+- [ ] Siguiente tarea: probar reintentos HTTP e idempotencia offline con servidor simulado, validar restauración después de reiniciar la base y ejecutar pruebas SQLite de conflictos de transferencia.

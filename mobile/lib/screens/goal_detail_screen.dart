@@ -442,6 +442,43 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
     }
   }
 
+  Future<void> _resolveEntryConflict(GoalEntry entry) async {
+    final keepLocal = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Aporte o retiro sin sincronizar'),
+        content: const Text(
+          'El servidor rechazó esta edición o reversión. Puedes reintentar el '
+          'cambio local o descartarlo para conservar el registro del servidor.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Usar servidor'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Reintentar cambio'),
+          ),
+        ],
+      ),
+    );
+    if (keepLocal == null || !mounted) return;
+    try {
+      await context.read<FinanceProvider>().resolveGoalEntryConflict(
+            localId: entry.id,
+            keepLocal: keepLocal,
+          );
+      await _reloadGoal();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo resolver el conflicto: $error')),
+        );
+      }
+    }
+  }
+
   Future<void> _reloadGoal() async {
     final finance = context.read<FinanceProvider>();
     final records = await finance.db.records('goal');
@@ -1027,10 +1064,13 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
         ),
         isThreeLine: entry.note.isNotEmpty,
         trailing: entry.pending
-            ? Icon(
-                entry.conflicted ? Icons.sync_problem : Icons.sync,
-                color: entry.conflicted ? colors.error : colors.outline,
-              )
+            ? entry.conflicted
+                ? IconButton(
+                    tooltip: 'Resolver conflicto',
+                    onPressed: () => _resolveEntryConflict(entry),
+                    icon: Icon(Icons.sync_problem, color: colors.error),
+                  )
+                : Icon(Icons.sync, color: colors.outline)
             : entry.affectsBalance && entry.reversalOf == null
                 ? PopupMenuButton<String>(
                     tooltip: 'Acciones del registro',

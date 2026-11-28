@@ -196,6 +196,7 @@ class FinanceProvider extends ChangeNotifier {
       note: note,
     );
     _notify();
+    unawaited(synchronize());
     return updated;
   }
 
@@ -210,6 +211,7 @@ class FinanceProvider extends ChangeNotifier {
       note: note,
     );
     _notify();
+    unawaited(synchronize());
     return reversal;
   }
 
@@ -248,6 +250,18 @@ class FinanceProvider extends ChangeNotifier {
     await db.resolveGoalReservationConflict(
       goalId: goalId,
       accountId: accountId,
+      keepLocal: keepLocal,
+    );
+    _notify();
+    if (keepLocal) unawaited(synchronize());
+  }
+
+  Future<void> resolveGoalEntryConflict({
+    required String localId,
+    required bool keepLocal,
+  }) async {
+    await db.resolveGoalEntryConflict(
+      localId: localId,
       keepLocal: keepLocal,
     );
     _notify();
