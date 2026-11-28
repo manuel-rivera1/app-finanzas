@@ -5,6 +5,7 @@ import 'providers/auth_provider.dart';
 import 'providers/finance_provider.dart';
 import 'screens/auth_screen.dart';
 import 'screens/home_screen.dart';
+import 'theme/app_theme.dart';
 
 void main() => runApp(
       ChangeNotifierProvider(
@@ -16,30 +17,6 @@ void main() => runApp(
 class FinanControl extends StatelessWidget {
   const FinanControl({super.key});
 
-  ThemeData _theme(Brightness brightness) {
-    final dark = brightness == Brightness.dark;
-    final scheme = ColorScheme.fromSeed(
-      seedColor: const Color(0xFFB88A27),
-      brightness: brightness,
-    ).copyWith(
-      primary: dark ? const Color(0xFFE0B84F) : const Color(0xFF775600),
-      onPrimary: dark ? const Color(0xFF1D180A) : Colors.white,
-      secondary: dark ? const Color(0xFFD0B66A) : const Color(0xFF665A3D),
-    );
-    return ThemeData(
-      useMaterial3: true,
-      colorScheme: scheme,
-      scaffoldBackgroundColor:
-          dark ? const Color(0xFF101113) : const Color(0xFFF5F5F1),
-      appBarTheme: AppBarTheme(
-        backgroundColor:
-            dark ? const Color(0xFF101113) : const Color(0xFFF5F5F1),
-        foregroundColor: scheme.onSurface,
-        elevation: 0,
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final auth = context.watch<AuthProvider>();
@@ -50,8 +27,8 @@ class FinanControl extends StatelessWidget {
         supportedLocales: const [Locale('es', 'CO')],
         localizationsDelegates: GlobalMaterialLocalizations.delegates,
         themeMode: auth.themeMode,
-        theme: _theme(Brightness.light),
-        darkTheme: _theme(Brightness.dark),
+        theme: AppTheme.light(),
+        darkTheme: AppTheme.dark(),
         builder: (context, child) {
           if (!auth.authenticated) return child!;
           return KeyedSubtree(

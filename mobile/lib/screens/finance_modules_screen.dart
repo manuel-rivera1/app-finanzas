@@ -6,7 +6,9 @@ import '../data/api_config.dart';
 import '../providers/auth_provider.dart';
 import '../providers/finance_provider.dart';
 import '../services/payment_notification_service.dart';
+import '../theme/app_theme.dart';
 import '../utils/money.dart';
+import 'goal_simulator_dialog.dart';
 
 class _FieldDefinition {
   final String key;
@@ -653,42 +655,86 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
       details.add(value);
     }
     return Card(
-      child: ListTile(
-        onTap: type == 'account' || type == 'card'
-            ? () => _showMovements(type, record, title)
-            : null,
-        leading: CircleAvatar(
-          backgroundColor:
-              _institutionColor(institution).withValues(alpha: 0.18),
-          child: Icon(
-            _institutionIcon(institution, type),
-            color: _institutionColor(institution),
-          ),
-        ),
-        title: Text(title),
-        subtitle: Text(
-          details.join(' · '),
-          maxLines: 3,
-          overflow: TextOverflow.ellipsis,
-        ),
-        trailing: PopupMenuButton<String>(
-          onSelected: (action) {
-            if (action == 'edit') _edit(type, record);
-            if (action == 'delete') _delete(type, record);
-            if (action == 'archive') _setArchived(type, record, true);
-            if (action == 'activate') _setArchived(type, record, false);
-          },
-          itemBuilder: (_) => [
-            const PopupMenuItem(value: 'edit', child: Text('Editar')),
-            if (type == 'account' || type == 'card')
-              PopupMenuItem(
-                value: data['archived'] == true ? 'activate' : 'archive',
-                child:
-                    Text(data['archived'] == true ? 'Reactivar' : 'Archivar'),
+      child: Column(
+        children: [
+          ListTile(
+            onTap: type == 'account' || type == 'card'
+                ? () => _showMovements(type, record, title)
+                : null,
+            leading: CircleAvatar(
+              backgroundColor:
+                  _institutionColor(institution).withValues(alpha: 0.18),
+              child: Icon(
+                _institutionIcon(institution, type),
+                color: _institutionColor(institution),
               ),
-            const PopupMenuItem(value: 'delete', child: Text('Eliminar')),
-          ],
-        ),
+            ),
+            title: Text(title),
+            subtitle: Text(
+              details.join(' · '),
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+            ),
+            trailing: PopupMenuButton<String>(
+              onSelected: (action) {
+                if (action == 'edit') _edit(type, record);
+                if (action == 'delete') _delete(type, record);
+                if (action == 'archive') _setArchived(type, record, true);
+                if (action == 'activate') _setArchived(type, record, false);
+              },
+              itemBuilder: (_) => [
+                const PopupMenuItem(value: 'edit', child: Text('Editar')),
+                if (type == 'account' || type == 'card')
+                  PopupMenuItem(
+                    value: data['archived'] == true ? 'activate' : 'archive',
+                    child: Text(
+                      data['archived'] == true ? 'Reactivar' : 'Archivar',
+                    ),
+                  ),
+                const PopupMenuItem(value: 'delete', child: Text('Eliminar')),
+              ],
+            ),
+          ),
+          if (type == 'goal')
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: OutlinedButton.icon(
+                  onPressed: () => _showGoalSimulator(data),
+                  icon: const Icon(Icons.calculate_outlined),
+                  label: const Text('Simular ahorro'),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showGoalSimulator(Map<String, Object?> data) async {
+    final now = DateTime.now();
+    final end = DateTime(now.year, now.month, 1);
+    final start = DateTime(now.year, now.month - 3, 1);
+    final recentMovements =
+        context.read<FinanceProvider>().movements.where((movement) {
+      final date = DateTime(movement.date.year, movement.date.month, 1);
+      return !date.isBefore(start) && date.isBefore(end);
+    });
+    final net = recentMovements.fold<int>(
+      0,
+      (total, movement) =>
+          total + (movement.income ? movement.amount : -movement.amount),
+    );
+    final targetDate = DateTime.tryParse(data['targetDate'] as String? ?? '');
+
+    await showDialog<void>(
+      context: context,
+      builder: (context) => GoalSimulatorDialog(
+        targetAmount: (data['targetAmount'] as num).toInt(),
+        savedAmount: (data['savedAmount'] as num).toInt(),
+        targetDate: targetDate,
+        estimatedMonthlyNet: net ~/ 3,
       ),
     );
   }
@@ -741,8 +787,13 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                             trailing: Text(
                               '${movement.income ? '+' : '-'}${money(movement.amount)}',
                               style: TextStyle(
-                                color:
-                                    movement.income ? Colors.green : Colors.red,
+                                color: movement.income
+                                    ? Theme.of(context)
+                                        .extension<AppSemanticColors>()!
+                                        .income
+                                    : Theme.of(context)
+                                        .extension<AppSemanticColors>()!
+                                        .expense,
                               ),
                             ),
                           );

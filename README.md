@@ -38,7 +38,7 @@ flutter test
 flutter build apk --release --target-platform android-arm64 --split-per-abi
 ```
 
-El APK ARM64 release se genera en `mobile\build\app\outputs\flutter-apk\app-arm64-v8a-release.apk`. La app rechaza HTTP en release y no permite direcciones IP privadas.
+La versión ARM64 release `1.0.3+4` se generó y verificó en `mobile\build\app\outputs\flutter-apk\app-arm64-v8a-release.apk` (firma APK v2, paquete `com.financontrol.financontrol`, ABI `arm64-v8a`). La app rechaza HTTP en release y no permite direcciones IP privadas.
 
 ### Firma y actualizaciones
 
@@ -55,6 +55,8 @@ Para instalar la primera versión, copia el APK al teléfono y ábrelo, habilita
 - En "Mis cuentas" se pueden registrar varias cuentas y tarjetas por entidad, agregar alias y solo los últimos cuatro dígitos, archivarlas y consultar sus movimientos. El saldo calculado se muestra separado del saldo bancario verificado y de su fecha de conciliación.
 - Dashboard por períodos, calendario de pagos, calculadora de transporte, reportes PDF/Excel/CSV y recordatorios locales de pagos.
 - El dashboard permite filtrar por día, semana, quincena, mes, año o rango personalizado; compara el período anterior, muestra cuentas, presupuestos, pagos próximos y metas, e incluye un control para ocultar saldos. La paleta Material 3 usa amarillo cálido con superficies neutras en modo claro y oscuro.
+- El tema visual centraliza paleta, estilos de componentes y colores semánticos; la pantalla de acceso, el icono vectorial y el splash usan la identidad amarilla/negra. La tipografía local, el rediseño completo de pantallas y la validación visual en emulador/dispositivo siguen pendientes.
+- El simulador de metas calcula progreso, aportes diarios/semanales/quincenales/mensuales y una fecha estimada a partir del ahorro actual. La estimación usa el flujo neto de los últimos tres meses completos cuando hay movimientos registrados; simular no reserva dinero ni crea movimientos.
 - Los ingresos, saldos, límites, categorías, fechas y demás valores se ingresan por usuario. El código no establece salarios, pensiones ni gastos personales.
 
 ## Integración bancaria Android
@@ -62,3 +64,7 @@ Para instalar la primera versión, copia el APK al teléfono y ábrelo, habilita
 Se identificaron en las fichas oficiales de Google Play los paquetes de Nequi (`com.nequi.MobileApp`), Mi Bancolombia (`co.com.bancolombia.personas.superapp`) y Nu (`com.nu.production`). La identificación del paquete no significa que las notificaciones sean compatibles: la captura automática permanece desactivada porque no se han probado formatos reales ni parsers de cada entidad en un teléfono. No se solicitan permisos de acceso a notificaciones y no se guardan ni transmiten textos de notificaciones. Para habilitarla de forma segura primero se requiere validar muestras reales redactadas y probar los casos de autenticación, movimientos, duplicados y revocación del permiso en Android. Esta versión no implementa todavía la captura nativa ni la bandeja de revisión automática.
 
 Los movimientos antiguos sin `userId` se conservan en Atlas, pero no se muestran a ninguna cuenta nueva. No se migran sin respaldo validado y autorización explícita del propietario.
+
+## Seguimiento de alcance
+
+Consulta [`TASKS.md`](./TASKS.md) para el estado auditado de los requisitos, las funciones verificadas y el trabajo pendiente. En particular, los módulos financieros distintos de movimientos todavía requieren caché y sincronización offline; no se deben interpretar sus formularios actuales como soporte offline.
