@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../data/api_config.dart';
 import '../data/auth_service.dart';
 
 class AuthProvider extends ChangeNotifier {
@@ -42,7 +43,7 @@ class AuthProvider extends ChangeNotifier {
       await action();
       userEmail = await service.email;
     } catch (exception) {
-      error = exception.toString();
+      error = apiErrorMessage(exception);
     } finally {
       busy = false;
       notifyListeners();

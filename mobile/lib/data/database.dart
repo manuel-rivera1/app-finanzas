@@ -180,7 +180,7 @@ class FinanceDatabase {
     final response = await _request(
       (token) => http
           .get(_financeUri(type), headers: _headers(token))
-          .timeout(const Duration(seconds: 15)),
+          .timeout(ApiConfig.requestTimeout),
     );
     final result = _check(response) as List;
     return result
@@ -202,14 +202,14 @@ class FinanceDatabase {
                 headers: _headers(token),
                 body: body,
               )
-              .timeout(const Duration(seconds: 15))
+              .timeout(ApiConfig.requestTimeout)
           : http
               .put(
                 _financeUri(type, id),
                 headers: _headers(token),
                 body: body,
               )
-              .timeout(const Duration(seconds: 15)),
+              .timeout(ApiConfig.requestTimeout),
     );
     _check(response);
   }
@@ -218,7 +218,7 @@ class FinanceDatabase {
     final response = await _request(
       (token) => http
           .delete(_financeUri(type, id), headers: _headers(token))
-          .timeout(const Duration(seconds: 15)),
+          .timeout(ApiConfig.requestTimeout),
     );
     _check(response);
   }
@@ -262,7 +262,8 @@ class FinanceDatabase {
     } catch (error) {
       nextRetryAt ??= DateTime.now().add(const Duration(seconds: 5));
       syncError =
-          'Sin sincronizar; los cambios siguen guardados en este dispositivo. $error';
+          'Sin sincronizar; los cambios siguen guardados en este dispositivo. '
+              '${apiErrorMessage(error)}';
     }
   }
 
@@ -285,7 +286,7 @@ class FinanceDatabase {
             final response = await _request(
               (token) => http
                   .delete(_movementUri(remoteId), headers: _headers(token))
-                  .timeout(const Duration(seconds: 15)),
+                  .timeout(ApiConfig.requestTimeout),
             );
             if (response.statusCode >= 300 && response.statusCode != 404) {
               _check(response);
@@ -312,7 +313,7 @@ class FinanceDatabase {
                   headers: _headers(token),
                   body: jsonEncode(payload),
                 )
-                .timeout(const Duration(seconds: 15)),
+                .timeout(ApiConfig.requestTimeout),
           );
         } else {
           payload['baseVersion'] = row['server_version'];
@@ -323,7 +324,7 @@ class FinanceDatabase {
                   headers: _headers(token),
                   body: jsonEncode(payload),
                 )
-                .timeout(const Duration(seconds: 15)),
+                .timeout(ApiConfig.requestTimeout),
           );
         }
         final remote = _check(response) as Map;
@@ -399,7 +400,7 @@ class FinanceDatabase {
     final response = await _request(
       (token) => http
           .get(_movementUri('', sync: true), headers: _headers(token))
-          .timeout(const Duration(seconds: 15)),
+          .timeout(ApiConfig.requestTimeout),
     );
     final remoteMovements = _check(response) as List;
     final database = await _database;

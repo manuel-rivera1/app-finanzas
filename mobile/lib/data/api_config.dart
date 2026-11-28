@@ -1,9 +1,17 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
 class ApiConfig {
-  static const _rawUrl = String.fromEnvironment('API_URL');
+  static const _rawUrl = String.fromEnvironment(
+    'API_URL',
+    defaultValue: 'https://financontrol-api.onrender.com',
+  );
+  static Duration get requestTimeout =>
+      baseUri.host == 'financontrol-api.onrender.com'
+          ? const Duration(seconds: 90)
+          : const Duration(seconds: 15);
 
   static Uri get baseUri {
     final uri = Uri.tryParse(_rawUrl);
@@ -56,4 +64,18 @@ class ApiConfig {
         (first == 172 && second >= 16 && second <= 31) ||
         (first == 169 && second == 254);
   }
+}
+
+String apiErrorMessage(Object error) {
+  if (error is TimeoutException) {
+    return ApiConfig.baseUri.host == 'financontrol-api.onrender.com'
+        ? 'El servidor gratuito de Render puede estar iniciando. Espera un '
+            'momento y vuelve a intentar.'
+        : 'La solicitud al servidor agotó el tiempo de espera.';
+  }
+  if (error is SocketException) {
+    return 'No hay conexión con el servidor. Revisa internet y vuelve a '
+        'intentar.';
+  }
+  return error.toString();
 }

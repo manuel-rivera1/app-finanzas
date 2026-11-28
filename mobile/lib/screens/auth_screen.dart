@@ -108,6 +108,15 @@ class _AuthScreenState extends State<AuthScreen> {
                       ),
                     ),
                   ],
+                  if (auth.busy)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 12),
+                      child: Text(
+                        'Conectando con el servidor. En el plan gratuito, '
+                        'Render puede tardar hasta 90 segundos al despertar.',
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
                   const SizedBox(height: 20),
                   FilledButton(
                     onPressed: auth.busy ? null : _submit,

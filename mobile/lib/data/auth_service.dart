@@ -87,7 +87,7 @@ class AuthService {
           headers: const {'Content-Type': 'application/json'},
           body: jsonEncode({'email': email.trim(), 'password': password}),
         )
-        .timeout(const Duration(seconds: 15));
+        .timeout(ApiConfig.requestTimeout);
     final data = _decodeResponse(response);
     await _saveCredentials(data);
   }
@@ -112,7 +112,7 @@ class AuthService {
           headers: const {'Content-Type': 'application/json'},
           body: jsonEncode({'refreshToken': refreshToken}),
         )
-        .timeout(const Duration(seconds: 15));
+        .timeout(ApiConfig.requestTimeout);
     if (response.statusCode == 401) {
       await clearCredentials();
       throw const SessionExpiredException('La sesión venció. Inicia sesión.');

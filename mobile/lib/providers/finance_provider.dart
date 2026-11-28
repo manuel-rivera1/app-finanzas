@@ -26,6 +26,7 @@ class FinanceProvider extends ChangeNotifier {
 
   List<Movement> movements = [];
   bool loading = true;
+  bool syncing = false;
   String? error;
   String? syncError;
   bool _disposed = false;
@@ -58,20 +59,26 @@ class FinanceProvider extends ChangeNotifier {
   }
 
   Future<void> synchronize() async {
-    await db.synchronize();
-    syncError = db.syncError;
-    if (syncError == null) {
-      _syncRetryTimer?.cancel();
-      _syncRetryTimer = null;
-    } else {
-      _scheduleRetry();
-    }
-    try {
-      movements = await db.all();
-    } catch (exception) {
-      error = 'No se pudieron leer los datos locales: $exception';
-    }
+    syncing = true;
     _notify();
+    try {
+      await db.synchronize();
+      syncError = db.syncError;
+      if (syncError == null) {
+        _syncRetryTimer?.cancel();
+        _syncRetryTimer = null;
+      } else {
+        _scheduleRetry();
+      }
+      try {
+        movements = await db.all();
+      } catch (exception) {
+        error = 'No se pudieron leer los datos locales: $exception';
+      }
+    } finally {
+      syncing = false;
+      _notify();
+    }
   }
 
   void _scheduleRetry() {

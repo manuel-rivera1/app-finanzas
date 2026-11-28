@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 import 'package:flutter/services.dart';
 
+import '../data/api_config.dart';
 import '../providers/auth_provider.dart';
 import '../providers/finance_provider.dart';
 import '../services/payment_notification_service.dart';
@@ -264,7 +265,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
       _notificationsAllowed =
           await PaymentNotificationService.schedule(reminders);
     } catch (error) {
-      _error = 'No se pudieron cargar los módulos: $error';
+      _error = 'No se pudieron cargar los módulos: ${apiErrorMessage(error)}';
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -283,7 +284,20 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
           ],
         ),
         body: _loading
-            ? const Center(child: CircularProgressIndicator())
+            ? const Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    CircularProgressIndicator(),
+                    SizedBox(height: 16),
+                    Text(
+                      'Conectando con Render. El servidor gratuito puede '
+                      'tardar hasta 90 segundos al despertar.',
+                      textAlign: TextAlign.center,
+                    ),
+                  ],
+                ),
+              )
             : _error != null
                 ? Center(
                     child: Padding(
@@ -760,7 +774,9 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                             updateDialog(() => saving = false);
                             ScaffoldMessenger.of(dialogContext).showSnackBar(
                               SnackBar(
-                                content: Text('No se pudo guardar: $error'),
+                                content: Text(
+                                  'No se pudo guardar: ${apiErrorMessage(error)}',
+                                ),
                               ),
                             );
                           }
@@ -812,7 +828,9 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('No se pudo eliminar: $error')),
+          SnackBar(
+            content: Text('No se pudo eliminar: ${apiErrorMessage(error)}'),
+          ),
         );
       }
     }

@@ -178,6 +178,7 @@ class _HomeScreenState extends State<HomeScreen> {
               style: Theme.of(context).textTheme.titleMedium,
             ),
           ),
+        if (provider.syncing) _syncProgress(),
         if (provider.syncError != null) _syncWarning(provider),
         _periodControls(),
         Card(
@@ -248,6 +249,7 @@ class _HomeScreenState extends State<HomeScreen> {
         key: const ValueKey('history'),
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
         children: [
+          if (provider.syncing) _syncProgress(),
           if (provider.syncError != null) _syncWarning(provider),
           _periodControls(),
           const SizedBox(height: 12),
@@ -272,6 +274,19 @@ class _HomeScreenState extends State<HomeScreen> {
             tooltip: 'Reintentar sincronización',
             onPressed: provider.synchronize,
             icon: const Icon(Icons.sync),
+          ),
+        ),
+      );
+
+  Widget _syncProgress() => const Card(
+        child: ListTile(
+          leading: SizedBox.square(
+            dimension: 24,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+          title: Text('Sincronizando cambios'),
+          subtitle: Text(
+            'Render gratuito puede tardar hasta 90 segundos al despertar.',
           ),
         ),
       );
