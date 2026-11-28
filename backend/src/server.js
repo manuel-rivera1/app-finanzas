@@ -6,6 +6,7 @@ import authRoutes from './routes/auth.js';
 import finance from './routes/finance.js';
 import movements from './routes/movements.js';
 import transfers from './routes/transfers.js';
+import goals from './routes/goals.js';
 import {requireAuth} from './middleware/auth.js';
 if(!process.env.MONGO_URI || !process.env.JWT_ACCESS_SECRET || process.env.JWT_ACCESS_SECRET.length<32) throw new Error('Configura MONGO_URI y un JWT_ACCESS_SECRET aleatorio de al menos 32 caracteres');
 const app=express();
@@ -20,6 +21,7 @@ app.get('/health',(req,res)=>{
 });
 app.use('/api/movements',requireAuth,movements);
 app.use('/api/transfers',requireAuth,transfers);
+app.use('/api/goals',requireAuth,goals);
 app.use('/api/finance',requireAuth,finance);
 app.use((err,req,res,next)=>{console.error('API error:',err.name);const bad=err.name==='ValidationError'||err.status===400;res.status(bad?400:500).json({error:bad?'Datos inválidos':'Error del servidor'});});
 await mongoose.connect(process.env.MONGO_URI);
