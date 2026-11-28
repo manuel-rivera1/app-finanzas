@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../models/goal_entry.dart';
+import '../models/goal_reservation.dart';
 import '../providers/finance_provider.dart';
 import '../utils/goal_projection.dart';
 import '../utils/money.dart';
@@ -26,6 +27,8 @@ class GoalDetailScreen extends StatefulWidget {
 class _GoalDetailScreenState extends State<GoalDetailScreen> {
   late Map<String, Object?> _goal = widget.goal;
   late Future<List<GoalEntry>> _entries;
+  late Future<List<GoalReservation>> _reservations;
+  late Future<List<Map<String, Object?>>> _accounts;
 
   String get _goalId => _goal['_id'] as String;
   Map<String, Object?> get _data =>
@@ -36,14 +39,22 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
   @override
   void initState() {
     super.initState();
-    _entries = context.read<FinanceProvider>().goalEntries(_goalId);
+    final finance = context.read<FinanceProvider>();
+    _entries = finance.goalEntries(_goalId);
+    _reservations = finance.goalReservations(_goalId);
+    _accounts = finance.db.records('account');
   }
 
   Future<void> _refresh() async {
+    final finance = context.read<FinanceProvider>();
     setState(() {
-      _entries = context.read<FinanceProvider>().goalEntries(_goalId);
+      _entries = finance.goalEntries(_goalId);
+      _reservations = finance.goalReservations(_goalId);
+      _accounts = finance.db.records('account');
     });
     await _entries;
+    await _reservations;
+    await _accounts;
   }
 
   Future<void> _recordEntry(String operation) async {
@@ -442,6 +453,171 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
     if (mounted) {
       setState(() => _entries = finance.goalEntries(_goalId));
       await _entries;
+      setState(() {
+        _reservations = finance.goalReservations(_goalId);
+        _accounts = finance.db.records('account');
+      });
+    }
+  }
+
+  Future<void> _editReservation({
+    List<GoalReservation> existing = const [],
+  }) async {
+    final finance = context.read<FinanceProvider>();
+    final accounts = await finance.db.records('account');
+    final activeAccounts = accounts.where((account) {
+      final data = account['data'] as Map;
+      return data['archived'] != true;
+    }).toList();
+    if (activeAccounts.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Primero registra una cuenta activa.')),
+        );
+      }
+      return;
+    }
+
+    final amount = TextEditingController();
+    final formKey = GlobalKey<FormState>();
+    final initialReservations = existing
+        .where(
+          (reservation) => activeAccounts.any(
+            (account) => account['_id'] == reservation.accountId,
+          ),
+        )
+        .toList();
+    final initialReservation =
+        initialReservations.isEmpty ? null : initialReservations.first;
+    String? selectedAccountId = initialReservation?.accountId ??
+        (activeAccounts.first['_id'] as String);
+    amount.text = initialReservation?.amount.toString() ?? '';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Reservar dinero por cuenta'),
+          content: Form(
+            key: formKey,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                DropdownButtonFormField<String>(
+                  initialValue: selectedAccountId,
+                  decoration: const InputDecoration(labelText: 'Cuenta'),
+                  items: activeAccounts.map((account) {
+                    final data = account['data'] as Map;
+                    final alias = data['alias'] as String? ?? '';
+                    return DropdownMenuItem(
+                      value: account['_id'] as String,
+                      child: Text(
+                        alias.isEmpty
+                            ? data['name'] as String? ?? 'Cuenta'
+                            : alias,
+                      ),
+                    );
+                  }).toList(),
+                  onChanged: (value) {
+                    if (value == null) return;
+                    final reserved = existing
+                        .where((item) => item.accountId == value)
+                        .toList();
+                    setDialogState(() {
+                      selectedAccountId = value;
+                      amount.text = reserved.isEmpty
+                          ? ''
+                          : reserved.first.amount.toString();
+                    });
+                  },
+                ),
+                TextFormField(
+                  controller: amount,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Valor a reservar (COP)',
+                    prefixText: '\$ ',
+                  ),
+                  validator: (value) {
+                    final parsed = int.tryParse(value ?? '');
+                    if (parsed == null ||
+                        parsed <= 0 ||
+                        parsed > 1000000000000) {
+                      return 'Ingresa un valor positivo válido';
+                    }
+                    return null;
+                  },
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'El servidor valida el saldo registrado y las demás reservas. '
+                  'Reservar no registra un gasto ni aporta automáticamente.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              onPressed: () {
+                if (formKey.currentState!.validate()) {
+                  Navigator.pop(context, true);
+                }
+              },
+              child: const Text('Guardar reserva'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirmed != true || !mounted) {
+      amount.dispose();
+      return;
+    }
+    try {
+      await finance.saveGoalReservation(
+        goalId: _goalId,
+        accountId: selectedAccountId!,
+        amount: int.parse(amount.text),
+      );
+      await _reloadGoal();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Reserva de cuenta guardada.')),
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo reservar el dinero: $error')),
+        );
+      }
+    } finally {
+      amount.dispose();
+    }
+  }
+
+  Future<void> _releaseReservation(GoalReservation reservation) async {
+    try {
+      await context.read<FinanceProvider>().removeGoalReservation(
+            goalId: _goalId,
+            accountId: reservation.accountId,
+          );
+      await _reloadGoal();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Reserva liberada.')),
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo liberar la reserva: $error')),
+        );
+      }
     }
   }
 
@@ -520,6 +696,8 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
                 ],
               ),
             ),
+            const SizedBox(height: 12),
+            _reservationPanel(),
             const SizedBox(height: 20),
             Text('Actividad', style: Theme.of(context).textTheme.titleLarge),
             const SizedBox(height: 8),
@@ -566,6 +744,95 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
       ),
     );
   }
+
+  Widget _reservationPanel() => Card(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Dinero reservado',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Agregar o editar reserva',
+                    onPressed: () async {
+                      final reservations = await _reservations;
+                      if (mounted)
+                        await _editReservation(existing: reservations);
+                    },
+                    icon: const Icon(Icons.add_circle_outline),
+                  ),
+                ],
+              ),
+              Text(
+                'Apartado por cuenta; no se suma al ahorro ni se registra como gasto.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 8),
+              FutureBuilder<List<GoalReservation>>(
+                future: _reservations,
+                builder: (context, snapshot) {
+                  if (snapshot.connectionState == ConnectionState.waiting) {
+                    return const LinearProgressIndicator();
+                  }
+                  if (snapshot.hasError) {
+                    return Text(
+                      'No se pudieron cargar las reservas: ${snapshot.error}',
+                    );
+                  }
+                  final reservations = snapshot.data ?? const [];
+                  if (reservations.isEmpty) {
+                    return const ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(Icons.account_balance_wallet_outlined),
+                      title: Text('Todavía no hay dinero reservado'),
+                    );
+                  }
+                  return FutureBuilder<List<Map<String, Object?>>>(
+                    future: _accounts,
+                    builder: (context, accountSnapshot) {
+                      final accounts = accountSnapshot.data ?? const [];
+                      return Column(
+                        children: reservations.map((reservation) {
+                          final matched = accounts.where(
+                            (account) =>
+                                account['_id'] == reservation.accountId,
+                          );
+                          final data = matched.isEmpty
+                              ? null
+                              : matched.first['data'] as Map;
+                          final name = data == null
+                              ? 'Cuenta archivada'
+                              : data['alias'] as String? ??
+                                  data['name'] as String? ??
+                                  'Cuenta';
+                          return ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            leading: const Icon(Icons.lock_outline),
+                            title: Text(name),
+                            subtitle: Text(money(reservation.amount)),
+                            trailing: IconButton(
+                              tooltip: 'Liberar reserva',
+                              onPressed: () => _releaseReservation(reservation),
+                              icon: const Icon(Icons.remove_circle_outline),
+                            ),
+                          );
+                        }).toList(),
+                      );
+                    },
+                  );
+                },
+              ),
+            ],
+          ),
+        ),
+      );
 
   Widget _hero(
     String name,

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import '../data/database.dart';
 import '../models/goal_entry.dart';
+import '../models/goal_reservation.dart';
 import '../models/movement.dart';
 import '../models/transfer.dart';
 import '../models/transfer_conflict.dart';
@@ -210,6 +211,31 @@ class FinanceProvider extends ChangeNotifier {
     );
     _notify();
     return reversal;
+  }
+
+  Future<List<GoalReservation>> goalReservations(String goalId) =>
+      db.goalReservations(goalId);
+
+  Future<GoalReservation> saveGoalReservation({
+    required String goalId,
+    required String accountId,
+    required int amount,
+  }) async {
+    final reservation = await db.saveGoalReservation(
+      goalId: goalId,
+      accountId: accountId,
+      amount: amount,
+    );
+    _notify();
+    return reservation;
+  }
+
+  Future<void> removeGoalReservation({
+    required String goalId,
+    required String accountId,
+  }) async {
+    await db.removeGoalReservation(goalId: goalId, accountId: accountId);
+    _notify();
   }
 
   List<Movement> period(DateTime month, int half) => movements

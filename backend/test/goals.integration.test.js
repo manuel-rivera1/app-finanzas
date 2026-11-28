@@ -5,6 +5,9 @@ import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import FinanceItem from '../src/models/FinanceItem.js';
 import GoalEntry from '../src/models/GoalEntry.js';
+import GoalReservation from '../src/models/GoalReservation.js';
+import Movement from '../src/models/Movement.js';
+import Transfer from '../src/models/Transfer.js';
 import { createAccessToken, requireAuth } from '../src/middleware/auth.js';
 import goalRoutes from '../src/routes/goals.js';
 
@@ -28,7 +31,13 @@ test(
 
     try {
       await mongoose.connect(replicaSet.getUri('financontrol_goal_test'));
-      await Promise.all([FinanceItem.init(), GoalEntry.init()]);
+      await Promise.all([
+        FinanceItem.init(),
+        GoalEntry.init(),
+        GoalReservation.init(),
+        Movement.init(),
+        Transfer.init(),
+      ]);
       const goal = await FinanceItem.create({
         userId: ownerId,
         type: 'goal',
@@ -169,6 +178,102 @@ test(
       ]);
       assert.deepEqual(concurrentWithdrawals.sort(), [201, 409]);
       assert.ok((await FinanceItem.findById(concurrentGoal.id)).data.savedAmount >= 0);
+
+      const reserveAccount = await FinanceItem.create({
+        userId: ownerId,
+        type: 'account',
+        data: { name: 'Cuenta reservable', kind: 'savings', initialBalance: 100000 },
+      });
+      const reserveGoal = await FinanceItem.create({
+        userId: ownerId,
+        type: 'goal',
+        data: { name: 'Reserva', targetAmount: 50000, savedAmount: 0 },
+      });
+      const secondReserveGoal = await FinanceItem.create({
+        userId: ownerId,
+        type: 'goal',
+        data: { name: 'Otra reserva', targetAmount: 50000, savedAmount: 0 },
+      });
+      const secondReserveAccount = await FinanceItem.create({
+        userId: ownerId,
+        type: 'account',
+        data: { name: 'Segunda cuenta', kind: 'savings', initialBalance: 100000 },
+      });
+      await Movement.create({
+        userId: ownerId,
+        accountId: reserveAccount.id,
+        title: 'Gasto registrado',
+        category: 'Hogar',
+        amount: 40000,
+        income: false,
+        date: '2026-11-28',
+      });
+      await Transfer.create({
+        userId: ownerId,
+        sourceAccountId: reserveAccount.id,
+        destinationAccountId: new mongoose.Types.ObjectId(),
+        amount: 20000,
+        fee: 1000,
+        date: '2026-11-28',
+      });
+      const reserveUrl = `${baseUrl}/${reserveGoal.id}/reservations/${reserveAccount.id}`;
+      const reserve = amount =>
+        fetch(reserveUrl, {
+          method: 'PUT',
+          headers: ownerHeaders,
+          body: JSON.stringify({ amount }),
+        });
+      const createdReservation = await reserve(30000);
+      assert.equal(createdReservation.status, 200);
+      assert.equal((await createdReservation.json()).amount, 30000);
+      assert.equal((await reserve(30000)).status, 200);
+      assert.equal(
+        await GoalReservation.countDocuments({
+          goalId: reserveGoal.id,
+          accountId: reserveAccount.id,
+        }),
+        1,
+      );
+      const updatedReservation = await reserve(35000);
+      assert.equal(updatedReservation.status, 200);
+      assert.equal((await updatedReservation.json()).amount, 35000);
+      assert.equal((await reserve(40000)).status, 409);
+
+      const overReservedGoal = await fetch(
+        `${baseUrl}/${reserveGoal.id}/reservations/${secondReserveAccount.id}`,
+        {
+          method: 'PUT',
+          headers: ownerHeaders,
+          body: JSON.stringify({ amount: 20000 }),
+        },
+      );
+      assert.equal(overReservedGoal.status, 409);
+      const accountOverReservation = await fetch(
+        `${baseUrl}/${secondReserveGoal.id}/reservations/${reserveAccount.id}`,
+        {
+          method: 'PUT',
+          headers: ownerHeaders,
+          body: JSON.stringify({ amount: 5000 }),
+        },
+      );
+      assert.equal(accountOverReservation.status, 409);
+      const isolatedReservations = await fetch(
+        `${baseUrl}/${reserveGoal.id}/reservations`,
+        { headers: otherHeaders },
+      );
+      assert.equal(isolatedReservations.status, 404);
+      const released = await fetch(reserveUrl, {
+        method: 'DELETE',
+        headers: ownerHeaders,
+      });
+      assert.equal(released.status, 204);
+      assert.equal(
+        await GoalReservation.countDocuments({
+          goalId: reserveGoal.id,
+          accountId: reserveAccount.id,
+        }),
+        0,
+      );
     } finally {
       await new Promise(resolve => server.close(resolve));
       await mongoose.disconnect();

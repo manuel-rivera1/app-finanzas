@@ -12,6 +12,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../models/movement.dart';
 import '../models/goal_entry.dart';
+import '../models/goal_reservation.dart';
 import '../models/transfer.dart';
 import '../models/transfer_conflict.dart';
 import 'api_config.dart';
@@ -684,6 +685,58 @@ class FinanceDatabase {
     await records('goal');
     final entries = await goalEntries(entry.goalId);
     return entries.firstWhere((item) => item.clientId == clientId);
+  }
+
+  Future<List<GoalReservation>> goalReservations(String goalId) async {
+    final response = await _request(
+      (token) => http
+          .get(
+            _goalReservationsUri(goalId),
+            headers: _headers(token),
+          )
+          .timeout(ApiConfig.requestTimeout),
+    );
+    return (_check(response) as List)
+        .map((item) =>
+            GoalReservation.fromMap(Map<String, Object?>.from(item as Map)))
+        .toList();
+  }
+
+  Future<GoalReservation> saveGoalReservation({
+    required String goalId,
+    required String accountId,
+    required int amount,
+  }) async {
+    if (amount <= 0 || amount > 1000000000000) {
+      throw ArgumentError('Valor de reserva inválido.');
+    }
+    final response = await _request(
+      (token) => http
+          .put(
+            _goalReservationUri(goalId, accountId),
+            headers: _headers(token),
+            body: jsonEncode({'amount': amount}),
+          )
+          .timeout(ApiConfig.requestTimeout),
+    );
+    return GoalReservation.fromMap(
+      Map<String, Object?>.from(_check(response) as Map),
+    );
+  }
+
+  Future<void> removeGoalReservation({
+    required String goalId,
+    required String accountId,
+  }) async {
+    final response = await _request(
+      (token) => http
+          .delete(
+            _goalReservationUri(goalId, accountId),
+            headers: _headers(token),
+          )
+          .timeout(ApiConfig.requestTimeout),
+    );
+    _check(response);
   }
 
   Future<GoalEntry> saveGoalEntry({
@@ -1525,6 +1578,12 @@ class FinanceDatabase {
       ApiConfig.endpoint(
         '/api/goals/$goalId/entries/$entryId${reverse ? '/reverse' : ''}',
       );
+
+  Uri _goalReservationsUri(String goalId) =>
+      ApiConfig.endpoint('/api/goals/$goalId/reservations');
+
+  Uri _goalReservationUri(String goalId, String accountId) =>
+      ApiConfig.endpoint('/api/goals/$goalId/reservations/$accountId');
 
   Uri _financeUri(String type, [String id = '']) =>
       ApiConfig.endpoint('/api/finance/$type${id.isEmpty ? '' : '/$id'}');

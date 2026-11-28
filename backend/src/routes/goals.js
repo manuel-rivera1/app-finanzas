@@ -2,6 +2,9 @@ import { Router } from 'express';
 import mongoose from 'mongoose';
 import FinanceItem from '../models/FinanceItem.js';
 import GoalEntry from '../models/GoalEntry.js';
+import GoalReservation from '../models/GoalReservation.js';
+import Movement from '../models/Movement.js';
+import Transfer from '../models/Transfer.js';
 
 const router = Router();
 const maxAmount = 1000000000000;
@@ -81,6 +84,179 @@ router.param('entryId', (req, res, next, id) =>
     ? next()
     : res.status(400).json({ error: 'ID de registro inválido' }),
 );
+router.param('accountId', (req, res, next, id) =>
+  mongoose.isObjectIdOrHexString(id)
+    ? next()
+    : res.status(400).json({ error: 'ID de cuenta inválido' }),
+);
+
+router.get('/:goalId/reservations', async (req, res) => {
+  const goal = await FinanceItem.exists({
+    _id: req.params.goalId,
+    userId: req.user.id,
+    type: 'goal',
+    deletedAt: null,
+  });
+  if (!goal) return res.sendStatus(404);
+  return res.json(
+    await GoalReservation.find({
+      userId: req.user.id,
+      goalId: req.params.goalId,
+    }).sort({ createdAt: 1 }),
+  );
+});
+
+router.put('/:goalId/reservations/:accountId', async (req, res) => {
+  const amount = req.body?.amount;
+  if (!Number.isSafeInteger(amount) || amount <= 0 || amount > maxAmount) {
+    return res.status(400).json({ error: 'Valor de reserva inválido' });
+  }
+
+  const session = await mongoose.startSession();
+  let reservation;
+  try {
+    await session.withTransaction(async () => {
+      const account = await FinanceItem.findOneAndUpdate(
+        {
+          _id: req.params.accountId,
+          userId: req.user.id,
+          type: 'account',
+          deletedAt: null,
+          'data.archived': { $ne: true },
+        },
+        { $inc: { version: 1 } },
+        { new: true, session },
+      );
+      if (!account) {
+        const error = new Error('Cuenta no encontrada o archivada');
+        error.status = 404;
+        throw error;
+      }
+      const goal = await FinanceItem.findOneAndUpdate(
+        {
+          _id: req.params.goalId,
+          userId: req.user.id,
+          type: 'goal',
+          deletedAt: null,
+        },
+        { $inc: { version: 1 } },
+        { new: true, session },
+      );
+      if (!goal) {
+        const error = new Error('Meta no encontrada');
+        error.status = 404;
+        throw error;
+      }
+
+      const existing = await GoalReservation.findOne({
+        userId: req.user.id,
+        goalId: goal._id,
+        accountId: account._id,
+      }).session(session);
+      const [movements, transfers, accountReservations, goalReservations] =
+        await Promise.all([
+          Movement.find({
+            userId: req.user.id,
+            accountId: account._id,
+            deletedAt: null,
+          })
+            .select('amount income')
+            .session(session),
+          Transfer.find({
+            userId: req.user.id,
+            deletedAt: null,
+            reversedAt: null,
+            $or: [
+              { sourceAccountId: account._id },
+              { destinationAccountId: account._id },
+            ],
+          })
+            .select('sourceAccountId destinationAccountId amount fee')
+            .session(session),
+          GoalReservation.find({
+            userId: req.user.id,
+            accountId: account._id,
+            goalId: { $ne: goal._id },
+          })
+            .select('amount')
+            .session(session),
+          GoalReservation.find({
+            userId: req.user.id,
+            goalId: goal._id,
+            accountId: { $ne: account._id },
+          })
+            .select('amount')
+            .session(session),
+        ]);
+      let calculatedBalance = account.data.initialBalance ?? 0;
+      for (const movement of movements) {
+        calculatedBalance += movement.income ? movement.amount : -movement.amount;
+      }
+      for (const transfer of transfers) {
+        if (String(transfer.sourceAccountId) === String(account._id)) {
+          calculatedBalance -= transfer.amount + transfer.fee;
+        } else {
+          calculatedBalance += transfer.amount;
+        }
+      }
+      const alreadyReservedOnAccount = accountReservations.reduce(
+        (total, item) => total + item.amount,
+        0,
+      );
+      const availableBalance = calculatedBalance - alreadyReservedOnAccount;
+      const alreadyReservedForGoal = goalReservations.reduce(
+        (total, item) => total + item.amount,
+        0,
+      );
+      const remainingTarget = Math.max(
+        0,
+        (goal.data.targetAmount ?? 0) - (goal.data.savedAmount ?? 0),
+      );
+      if (amount > availableBalance || amount + alreadyReservedForGoal > remainingTarget) {
+        const error = new Error(
+          amount > availableBalance
+            ? 'El saldo disponible de la cuenta no alcanza después de otras reservas'
+            : 'La reserva supera el valor pendiente de la meta',
+        );
+        error.status = 409;
+        throw error;
+      }
+      reservation = await GoalReservation.findOneAndUpdate(
+        {
+          userId: req.user.id,
+          goalId: goal._id,
+          accountId: account._id,
+        },
+        { $set: { amount } },
+        { new: true, upsert: true, runValidators: true, session },
+      );
+    });
+  } catch (error) {
+    if (error.status === 404 || error.status === 409) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    throw error;
+  } finally {
+    await session.endSession();
+  }
+  return res.json(reservation);
+});
+
+router.delete('/:goalId/reservations/:accountId', async (req, res) => {
+  const goal = await FinanceItem.exists({
+    _id: req.params.goalId,
+    userId: req.user.id,
+    type: 'goal',
+    deletedAt: null,
+  });
+  if (!goal) return res.sendStatus(404);
+  await GoalReservation.deleteOne({
+    userId: req.user.id,
+    goalId: req.params.goalId,
+    accountId: req.params.accountId,
+  });
+  return res.sendStatus(204);
+});
 
 router.get('/:goalId/entries', async (req, res) => {
   const goal = await FinanceItem.findOne({
