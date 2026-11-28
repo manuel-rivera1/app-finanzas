@@ -227,6 +227,7 @@ class FinanceProvider extends ChangeNotifier {
       amount: amount,
     );
     _notify();
+    unawaited(synchronize());
     return reservation;
   }
 
@@ -236,6 +237,21 @@ class FinanceProvider extends ChangeNotifier {
   }) async {
     await db.removeGoalReservation(goalId: goalId, accountId: accountId);
     _notify();
+    unawaited(synchronize());
+  }
+
+  Future<void> resolveGoalReservationConflict({
+    required String goalId,
+    required String accountId,
+    required bool keepLocal,
+  }) async {
+    await db.resolveGoalReservationConflict(
+      goalId: goalId,
+      accountId: accountId,
+      keepLocal: keepLocal,
+    );
+    _notify();
+    if (keepLocal) unawaited(synchronize());
   }
 
   List<Movement> period(DateTime month, int half) => movements

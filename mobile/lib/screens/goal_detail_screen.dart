@@ -621,6 +621,46 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
     }
   }
 
+  Future<void> _resolveReservationConflict(
+    GoalReservation reservation,
+  ) async {
+    final keepLocal = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Reserva sin sincronizar'),
+        content: const Text(
+          'El servidor rechazó esta reserva. Puedes reintentar el cambio local '
+          'después de revisar saldo y meta, o descartar solo el cambio local.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Descartar cambio local'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Reintentar'),
+          ),
+        ],
+      ),
+    );
+    if (keepLocal == null || !mounted) return;
+    try {
+      await context.read<FinanceProvider>().resolveGoalReservationConflict(
+            goalId: _goalId,
+            accountId: reservation.accountId,
+            keepLocal: keepLocal,
+          );
+      await _reloadGoal();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo resolver el conflicto: $error')),
+        );
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final data = _data;
@@ -816,12 +856,34 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
                             contentPadding: EdgeInsets.zero,
                             leading: const Icon(Icons.lock_outline),
                             title: Text(name),
-                            subtitle: Text(money(reservation.amount)),
-                            trailing: IconButton(
-                              tooltip: 'Liberar reserva',
-                              onPressed: () => _releaseReservation(reservation),
-                              icon: const Icon(Icons.remove_circle_outline),
+                            subtitle: Text(
+                              '${money(reservation.amount)}'
+                              '${reservation.conflicted ? ' · Requiere revisión' : ''}'
+                              '${reservation.pendingRemoval ? ' · Liberación pendiente' : ''}'
+                              '${reservation.pending && !reservation.conflicted && !reservation.pendingRemoval ? ' · Sincronización pendiente' : ''}',
                             ),
+                            trailing: reservation.conflicted
+                                ? IconButton(
+                                    tooltip: 'Resolver conflicto',
+                                    onPressed: () =>
+                                        _resolveReservationConflict(
+                                            reservation),
+                                    icon: Icon(
+                                      Icons.sync_problem,
+                                      color:
+                                          Theme.of(context).colorScheme.error,
+                                    ),
+                                  )
+                                : reservation.pending
+                                    ? const Icon(Icons.sync)
+                                    : IconButton(
+                                        tooltip: 'Liberar reserva',
+                                        onPressed: () =>
+                                            _releaseReservation(reservation),
+                                        icon: const Icon(
+                                          Icons.remove_circle_outline,
+                                        ),
+                                      ),
                           );
                         }).toList(),
                       );
