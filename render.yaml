@@ -5,7 +5,7 @@ services:
     region: oregon
     plan: free
     rootDir: backend
-    buildCommand: npm ci && npm test
+    buildCommand: npm ci --include=dev && npm test
     startCommand: npm start
     healthCheckPath: /health
     envVars:

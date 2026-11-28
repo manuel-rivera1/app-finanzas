@@ -57,6 +57,23 @@ internal class AppPrivacyChannel(private val activity: Activity, messenger: Bina
                         }
                     }
                 }
+                "setAutoLockSeconds" -> {
+                    val seconds = requireNotNull(call.argument<Int>("seconds"))
+                    require(seconds in allowedDelays)
+                    if (!preferences(activity).getBoolean(lockKey, false)) {
+                        result.success(false)
+                    } else {
+                        authenticate { accepted ->
+                            if (!accepted) result.success(false)
+                            else try {
+                                check(preferences(activity).edit().putInt(delayKey, seconds).commit())
+                                result.success(true)
+                            } catch (_: Exception) {
+                                result.error("privacy_unavailable", "No se pudo guardar el tiempo de bloqueo.", null)
+                            }
+                        }
+                    }
+                }
                 "setHideScreen" -> {
                     save(hideScreenKey, requireNotNull(call.argument<Boolean>("enabled")))
                     result.success(null)
@@ -69,12 +86,13 @@ internal class AppPrivacyChannel(private val activity: Activity, messenger: Bina
         }
     }
 
-    private fun settings(): Map<String, Boolean> {
+    private fun settings(): Map<String, Any> {
         val preferences = preferences(activity)
         return mapOf(
             "lockEnabled" to preferences.getBoolean(lockKey, false),
             "hideScreen" to preferences.getBoolean(hideScreenKey, false),
             "deviceSecure" to keyguard().isDeviceSecure,
+            "autoLockSeconds" to preferences.getInt(delayKey, 0).let { if (it in allowedDelays) it else 0 },
         )
     }
 
@@ -144,6 +162,8 @@ internal class AppPrivacyChannel(private val activity: Activity, messenger: Bina
     companion object {
         private const val lockKey = "lock_enabled"
         private const val hideScreenKey = "hide_screen"
+        private const val delayKey = "auto_lock_seconds"
+        private val allowedDelays = setOf(0, 30, 60, 300)
         private const val deviceCredentialRequest = 0x4FC
 
         private fun preferences(context: Context) =
