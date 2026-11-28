@@ -1,6 +1,13 @@
+import '../models/financial_contact.dart';
+
 enum ClassificationRuleMode { remember, alwaysAsk }
 
-enum ClassificationSource { rememberedRule, askRule, colombianMerchant }
+enum ClassificationSource {
+  rememberedRule,
+  askRule,
+  financialContact,
+  colombianMerchant
+}
 
 class ClassificationRule {
   const ClassificationRule({
@@ -94,6 +101,7 @@ class LocalCategorizer {
     required String merchant,
     String description = '',
     Iterable<ClassificationRule> rules = const [],
+    Iterable<FinancialContact> contacts = const [],
   }) {
     final normalizedMerchant = normalize(merchant);
     if (normalizedMerchant.isEmpty) return null;
@@ -108,6 +116,20 @@ class LocalCategorizer {
             : ClassificationSource.askRule,
         requiresConfirmation: !remembered,
       );
+    }
+
+    for (final contact in contacts) {
+      if (contact.archived || contact.category.trim().isEmpty) continue;
+      final name = normalize(contact.name);
+      final alias = normalize(contact.alias);
+      if (normalizedMerchant == name ||
+          (alias.isNotEmpty && normalizedMerchant == alias)) {
+        return ClassificationSuggestion(
+          category: contact.category,
+          source: ClassificationSource.financialContact,
+          requiresConfirmation: true,
+        );
+      }
     }
 
     final searchable = ' $normalizedMerchant ${normalize(description)} ';

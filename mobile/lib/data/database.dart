@@ -13,6 +13,7 @@ import 'package:sqflite/sqflite.dart';
 import '../models/movement.dart';
 import '../models/goal_entry.dart';
 import '../models/goal_reservation.dart';
+import '../models/financial_contact.dart';
 import '../models/transfer.dart';
 import '../models/transfer_conflict.dart';
 import 'api_config.dart';
@@ -65,7 +66,7 @@ class FinanceDatabase {
         _databasePath ?? p.join(await getDatabasesPath(), 'financontrol.db');
     return openDatabase(
       path,
-      version: 8,
+      version: 9,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE movements (
@@ -160,6 +161,15 @@ class FinanceDatabase {
             PRIMARY KEY (account_id, local_id)
           )
         ''');
+        await db.execute('''
+          CREATE TABLE financial_contacts (
+            account_id TEXT NOT NULL,
+            local_id TEXT NOT NULL,
+            encrypted_payload TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (account_id, local_id)
+          )
+        ''');
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -246,6 +256,17 @@ class FinanceDatabase {
         if (oldVersion < 8) {
           await db.execute('''
               CREATE TABLE classification_rules (
+                account_id TEXT NOT NULL,
+                local_id TEXT NOT NULL,
+                encrypted_payload TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (account_id, local_id)
+              )
+            ''');
+        }
+        if (oldVersion < 9) {
+          await db.execute('''
+              CREATE TABLE financial_contacts (
                 account_id TEXT NOT NULL,
                 local_id TEXT NOT NULL,
                 encrypted_payload TEXT NOT NULL,
@@ -1451,6 +1472,79 @@ class FinanceDatabase {
         );
       }
     }
+  }
+
+  Future<List<FinancialContact>> financialContacts() async {
+    final accountId = await _requiredAccountId();
+    final rows = await (await _database).query(
+      'financial_contacts',
+      where: 'account_id = ?',
+      whereArgs: [accountId],
+      orderBy: 'updated_at DESC',
+    );
+    final contacts = <FinancialContact>[];
+    for (final row in rows) {
+      contacts.add(FinancialContact.fromMap(
+        await _decrypt(row['encrypted_payload'] as String),
+        id: row['local_id'] as String,
+      ));
+    }
+    return contacts;
+  }
+
+  Future<FinancialContact> saveFinancialContact(
+    FinancialContact contact,
+  ) async {
+    final name = contact.name.trim();
+    final alias = contact.alias.trim();
+    final category = contact.category.trim();
+    final note = contact.note.trim();
+    if (name.isEmpty ||
+        name.length > 100 ||
+        alias.length > 80 ||
+        category.length > 80 ||
+        note.length > 300 ||
+        !const {'other', 'nequi', 'bancolombia', 'nu'}
+            .contains(contact.institution)) {
+      throw ArgumentError('Los datos del contacto no son válidos.');
+    }
+    final accountId = await _requiredAccountId();
+    final localId = contact.id ?? _newId();
+    await (await _database).insert(
+      'financial_contacts',
+      {
+        'account_id': accountId,
+        'local_id': localId,
+        'encrypted_payload': await _encrypt({
+          'name': name,
+          'alias': alias,
+          'institution': contact.institution,
+          'category': category,
+          'note': note,
+          'archived': contact.archived,
+        }),
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+    return FinancialContact(
+      id: localId,
+      name: name,
+      alias: alias,
+      institution: contact.institution,
+      category: category,
+      note: note,
+      archived: contact.archived,
+    );
+  }
+
+  Future<void> deleteFinancialContact(String localId) async {
+    final accountId = await _requiredAccountId();
+    await (await _database).delete(
+      'financial_contacts',
+      where: 'account_id = ? AND local_id = ?',
+      whereArgs: [accountId, localId],
+    );
   }
 
   Future<List<Map<String, Object?>>> records(String type) async {

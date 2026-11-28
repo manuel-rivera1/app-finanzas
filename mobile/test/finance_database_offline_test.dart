@@ -5,6 +5,7 @@ import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:financontrol/data/auth_service.dart';
 import 'package:financontrol/data/database.dart';
+import 'package:financontrol/models/financial_contact.dart';
 import 'package:financontrol/models/transfer.dart';
 import 'package:financontrol/utils/local_categorizer.dart';
 import 'package:sqflite/sqflite.dart';
@@ -112,7 +113,8 @@ void main() {
             'transfer_conflicts',
             'goal_entries',
             'goal_reservations',
-            'classification_rules'
+            'classification_rules',
+            'financial_contacts',
           ]));
       await migrated.close();
     } finally {
@@ -171,6 +173,76 @@ void main() {
       expect(rules.single.mode, ClassificationRuleMode.alwaysAsk);
       await database.removeClassificationRule('éxito');
       expect(await database.classificationRules(), isEmpty);
+    } finally {
+      await database.close();
+      await directory.delete(recursive: true);
+    }
+  });
+
+  test('keeps financial contacts encrypted, user-scoped and editable offline',
+      () async {
+    final directory = await Directory.systemTemp.createTemp('financontrol-db-');
+    final path = '${directory.path}\\contacts.db';
+    var database = _database(path);
+    try {
+      await database.all();
+      final saved = await database.saveFinancialContact(
+        const FinancialContact(
+          name: 'María Pérez',
+          alias: 'Mamá',
+          institution: 'nequi',
+          category: 'Apoyo familiar',
+          note: 'Alias elegido por la usuaria',
+        ),
+      );
+      expect(saved.id, isNotNull);
+
+      final inspect = await databaseFactory.openDatabase(
+        path,
+        options: OpenDatabaseOptions(singleInstance: false),
+      );
+      final raw = (await inspect.query(
+        'financial_contacts',
+        where: 'account_id = ?',
+        whereArgs: [_accountId],
+      ))
+          .single;
+      expect(raw['encrypted_payload'], isNot(contains('María')));
+      expect(raw['encrypted_payload'], isNot(contains('Mamá')));
+      await inspect.insert('financial_contacts', {
+        'account_id': 'another-test-user',
+        'local_id': 'other-contact',
+        'encrypted_payload': await _encryptForSeed({
+          'name': 'Otro usuario',
+          'alias': '',
+          'institution': 'other',
+          'category': '',
+          'note': '',
+          'archived': false,
+        }),
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      });
+      await inspect.close();
+
+      await database.close();
+      database = _database(path);
+      var contacts = await database.financialContacts();
+      expect(contacts, hasLength(1));
+      expect(contacts.single.name, 'María Pérez');
+      expect(contacts.single.category, 'Apoyo familiar');
+      await database.saveFinancialContact(FinancialContact(
+        id: saved.id,
+        name: saved.name,
+        alias: saved.alias,
+        institution: saved.institution,
+        category: saved.category,
+        note: saved.note,
+        archived: true,
+      ));
+      contacts = await database.financialContacts();
+      expect(contacts.single.archived, isTrue);
+      await database.deleteFinancialContact(saved.id!);
+      expect(await database.financialContacts(), isEmpty);
     } finally {
       await database.close();
       await directory.delete(recursive: true);

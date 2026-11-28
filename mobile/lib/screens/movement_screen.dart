@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../models/movement.dart';
+import '../models/financial_contact.dart';
 import '../providers/finance_provider.dart';
 import '../utils/local_categorizer.dart';
 
@@ -39,6 +40,7 @@ class _MovementScreenState extends State<MovementScreen> {
   bool categoryChangedManually = false;
   late final categoryInput = TextEditingController(text: category);
   List<ClassificationRule> classificationRules = [];
+  List<FinancialContact> financialContacts = [];
   ClassificationSuggestion? classificationSuggestion;
   final categories = [
     'Nómina',
@@ -75,9 +77,11 @@ class _MovementScreenState extends State<MovementScreen> {
         database.records('category'),
       ]);
       final rules = await database.classificationRules();
+      final contacts = await database.financialContacts();
       if (!mounted) return;
       setState(() {
         classificationRules = rules;
+        financialContacts = contacts;
         accounts = results[0]
             .where((record) => _isAvailableFinancialRecord(record, accountId))
             .toList();
@@ -137,6 +141,7 @@ class _MovementScreenState extends State<MovementScreen> {
       merchant: title.text,
       description: description.text,
       rules: classificationRules,
+      contacts: financialContacts,
     );
     if (!mounted) return;
     setState(() {
@@ -309,7 +314,10 @@ class _MovementScreenState extends State<MovementScreen> {
                     classificationSuggestion!.source ==
                             ClassificationSource.rememberedRule
                         ? 'Regla recordada: ${classificationSuggestion!.category}'
-                        : 'Sugerencia local: ${classificationSuggestion!.category}',
+                        : classificationSuggestion!.source ==
+                                ClassificationSource.financialContact
+                            ? 'Categoría del contacto: ${classificationSuggestion!.category}'
+                            : 'Sugerencia local: ${classificationSuggestion!.category}',
                   ),
                   subtitle: Text(
                     classificationSuggestion!.requiresConfirmation

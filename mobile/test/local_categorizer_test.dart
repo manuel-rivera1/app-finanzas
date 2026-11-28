@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:financontrol/models/financial_contact.dart';
 import 'package:financontrol/utils/local_categorizer.dart';
 
 void main() {
@@ -48,5 +49,22 @@ void main() {
       ),
       isNull,
     );
+  });
+
+  test('uses an explicitly chosen contact category but asks for confirmation',
+      () {
+    final suggestion = LocalCategorizer.suggest(
+      merchant: 'Mamá',
+      contacts: const [
+        FinancialContact(
+          name: 'María Pérez',
+          alias: 'Mamá',
+          category: 'Apoyo familiar',
+        ),
+      ],
+    );
+    expect(suggestion?.category, 'Apoyo familiar');
+    expect(suggestion?.source, ClassificationSource.financialContact);
+    expect(suggestion?.requiresConfirmation, isTrue);
   });
 }

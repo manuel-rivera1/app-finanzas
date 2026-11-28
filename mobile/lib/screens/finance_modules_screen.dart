@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import '../data/api_config.dart';
 import '../models/transfer.dart';
 import '../models/transfer_conflict.dart';
+import '../models/financial_contact.dart';
 import '../providers/auth_provider.dart';
 import '../providers/finance_provider.dart';
 import '../services/payment_notification_service.dart';
@@ -248,6 +249,8 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
   String? _warning;
   bool? _notificationsAllowed;
   bool _showArchivedAccounts = false;
+  bool _showArchivedContacts = false;
+  List<FinancialContact> _contacts = [];
   DateTime _calendarDate = DateTime.now();
   final _fare = TextEditingController();
   final _tripsPerDay = TextEditingController();
@@ -283,6 +286,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
           _records[type] = [];
           unavailable.add('${_modules[type]}: ${apiErrorMessage(error)}');
         }
+        _contacts = await finance.db.financialContacts();
       }
       if (unavailable.length == _modules.length) {
         throw StateError(unavailable.join('\n'));
@@ -415,7 +419,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                     ),
                   )
                 : DefaultTabController(
-                    length: _modules.length + 3,
+                    length: _modules.length + 4,
                     child: Column(
                       children: [
                         if (_warning != null)
@@ -439,6 +443,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                               Tab(text: 'Calendario'),
                               Tab(text: 'Transporte'),
                               Tab(text: 'Transferencias'),
+                              Tab(text: 'Contactos'),
                             ]),
                         ),
                         Expanded(
@@ -450,6 +455,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                                 _calendarTab(),
                                 _transportTab(),
                                 _transferTab(),
+                                _contactsTab(),
                               ]),
                           ),
                         ),
@@ -457,6 +463,301 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                     ),
                   ),
       );
+
+  Widget _contactsTab() {
+    final visible = _contacts
+        .where((contact) => contact.archived == _showArchivedContacts)
+        .toList();
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
+      children: [
+        const Card(
+          child: ListTile(
+            leading: Icon(Icons.lock_outline),
+            title: Text('Contactos guardados solo en este dispositivo'),
+            subtitle: Text(
+              'No se almacenan cuentas completas ni se deducen motivos de pago. '
+              'La sincronización segura entre dispositivos está pendiente.',
+            ),
+          ),
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Mostrar contactos archivados'),
+          value: _showArchivedContacts,
+          onChanged: (value) => setState(() => _showArchivedContacts = value),
+        ),
+        Align(
+          alignment: Alignment.centerRight,
+          child: FilledButton.icon(
+            onPressed: () => _editContact(),
+            icon: const Icon(Icons.person_add_alt_1),
+            label: const Text('Agregar contacto'),
+          ),
+        ),
+        if (visible.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 36),
+            child: Text(
+              'Aún no tienes contactos financieros en esta vista.',
+              textAlign: TextAlign.center,
+            ),
+          ),
+        for (final contact in visible)
+          Card(
+            child: ListTile(
+              leading: CircleAvatar(
+                child: Icon(
+                  contact.institution == 'nequi'
+                      ? Icons.account_balance_wallet_outlined
+                      : contact.institution == 'bancolombia'
+                          ? Icons.account_balance_outlined
+                          : contact.institution == 'nu'
+                              ? Icons.credit_card_outlined
+                              : Icons.person_outline,
+                ),
+              ),
+              title: Text(contact.alias.isEmpty ? contact.name : contact.alias),
+              subtitle: Text([
+                if (contact.alias.isNotEmpty) contact.name,
+                _contactInstitutionLabel(contact.institution),
+                if (contact.category.isNotEmpty) contact.category,
+                if (contact.note.isNotEmpty) contact.note,
+              ].join(' · ')),
+              trailing: PopupMenuButton<String>(
+                onSelected: (action) async {
+                  if (action == 'edit') {
+                    await _editContact(contact);
+                  } else if (action == 'archive') {
+                    await _setContactArchived(contact, !contact.archived);
+                  } else if (action == 'delete') {
+                    await _deleteContact(contact);
+                  }
+                },
+                itemBuilder: (_) => [
+                  const PopupMenuItem(
+                    value: 'edit',
+                    child: Text('Editar'),
+                  ),
+                  PopupMenuItem(
+                    value: 'archive',
+                    child: Text(contact.archived ? 'Restaurar' : 'Archivar'),
+                  ),
+                  const PopupMenuItem(
+                    value: 'delete',
+                    child: Text('Eliminar'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  String _contactInstitutionLabel(String institution) => switch (institution) {
+        'nequi' => 'Nequi',
+        'bancolombia' => 'Bancolombia',
+        'nu' => 'Nu Colombia',
+        _ => 'Otra entidad',
+      };
+
+  Future<void> _editContact([FinancialContact? contact]) async {
+    final name = TextEditingController(text: contact?.name ?? '');
+    final alias = TextEditingController(text: contact?.alias ?? '');
+    final category = TextEditingController(text: contact?.category ?? '');
+    final note = TextEditingController(text: contact?.note ?? '');
+    final formKey = GlobalKey<FormState>();
+    var institution = contact?.institution ?? 'other';
+    try {
+      final result = await showDialog<FinancialContact>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (context, updateDialog) => AlertDialog(
+            title: Text(contact == null ? 'Nuevo contacto' : 'Editar contacto'),
+            content: SizedBox(
+              width: 420,
+              child: Form(
+                key: formKey,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      TextFormField(
+                        controller: name,
+                        maxLength: 100,
+                        decoration: const InputDecoration(
+                          labelText: 'Nombre del destinatario',
+                        ),
+                        validator: (value) =>
+                            value == null || value.trim().isEmpty
+                                ? 'Escribe un nombre'
+                                : null,
+                      ),
+                      TextFormField(
+                        controller: alias,
+                        maxLength: 80,
+                        decoration: const InputDecoration(
+                          labelText: 'Alias (opcional)',
+                        ),
+                      ),
+                      DropdownButtonFormField<String>(
+                        initialValue: institution,
+                        decoration: const InputDecoration(labelText: 'Entidad'),
+                        items: const [
+                          DropdownMenuItem(
+                            value: 'other',
+                            child: Text('Otra entidad'),
+                          ),
+                          DropdownMenuItem(
+                            value: 'nequi',
+                            child: Text('Nequi'),
+                          ),
+                          DropdownMenuItem(
+                            value: 'bancolombia',
+                            child: Text('Bancolombia'),
+                          ),
+                          DropdownMenuItem(
+                            value: 'nu',
+                            child: Text('Nu Colombia'),
+                          ),
+                        ],
+                        onChanged: (value) {
+                          if (value != null) {
+                            updateDialog(() => institution = value);
+                          }
+                        },
+                      ),
+                      TextFormField(
+                        controller: category,
+                        maxLength: 80,
+                        decoration: const InputDecoration(
+                          labelText: 'Categoría preferida (opcional)',
+                        ),
+                      ),
+                      TextFormField(
+                        controller: note,
+                        maxLength: 300,
+                        maxLines: 3,
+                        decoration: const InputDecoration(
+                          labelText: 'Nota privada (opcional)',
+                        ),
+                      ),
+                      const Padding(
+                        padding: EdgeInsets.only(top: 8),
+                        child: Text(
+                          'El motivo de una transferencia siempre lo eliges tú.',
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('Cancelar'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  if (!formKey.currentState!.validate()) return;
+                  Navigator.pop(
+                    dialogContext,
+                    FinancialContact(
+                      id: contact?.id,
+                      name: name.text.trim(),
+                      alias: alias.text.trim(),
+                      institution: institution,
+                      category: category.text.trim(),
+                      note: note.text.trim(),
+                      archived: contact?.archived ?? false,
+                    ),
+                  );
+                },
+                child: const Text('Guardar'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (result == null) return;
+      final finance = context.read<FinanceProvider>();
+      await finance.db.saveFinancialContact(result);
+      _contacts = await finance.db.financialContacts();
+      if (mounted) setState(() {});
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo guardar el contacto: $error')),
+        );
+      }
+    } finally {
+      name.dispose();
+      alias.dispose();
+      category.dispose();
+      note.dispose();
+    }
+  }
+
+  Future<void> _setContactArchived(
+    FinancialContact contact,
+    bool archived,
+  ) async {
+    try {
+      final finance = context.read<FinanceProvider>();
+      await finance.db.saveFinancialContact(FinancialContact(
+        id: contact.id,
+        name: contact.name,
+        alias: contact.alias,
+        institution: contact.institution,
+        category: contact.category,
+        note: contact.note,
+        archived: archived,
+      ));
+      _contacts = await finance.db.financialContacts();
+      if (mounted) setState(() {});
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo actualizar el contacto: $error')),
+        );
+      }
+    }
+  }
+
+  Future<void> _deleteContact(FinancialContact contact) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Eliminar contacto'),
+        content: Text('¿Eliminar ${contact.name} de este dispositivo?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Eliminar'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      final finance = context.read<FinanceProvider>();
+      await finance.db.deleteFinancialContact(contact.id!);
+      _contacts = await finance.db.financialContacts();
+      if (mounted) setState(() {});
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo eliminar el contacto: $error')),
+        );
+      }
+    }
+  }
 
   Widget _moduleTab(String type) => RefreshIndicator(
         onRefresh: _load,
