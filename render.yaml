@@ -3,7 +3,7 @@ services:
     name: financontrol-api
     runtime: node
     region: oregon
-    plan: starter
+    plan: free
     rootDir: backend
     buildCommand: npm ci && npm test
     startCommand: npm start
