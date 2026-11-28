@@ -1,0 +1,228 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
+import 'package:provider/provider.dart';
+import '../models/movement.dart';
+import '../providers/finance_provider.dart';
+
+class MovementScreen extends StatefulWidget {
+  final Movement? movement;
+  const MovementScreen({super.key, this.movement});
+  @override
+  State<MovementScreen> createState() => _MovementScreenState();
+}
+
+class _MovementScreenState extends State<MovementScreen> {
+  final form = GlobalKey<FormState>();
+  late final title = TextEditingController(text: widget.movement?.title ?? '');
+  late final description =
+      TextEditingController(text: widget.movement?.description ?? '');
+  late final amount =
+      TextEditingController(text: widget.movement?.amount.toString() ?? '');
+  late bool income = widget.movement?.income ?? false;
+  late String category = widget.movement?.category ?? 'Otros';
+  late DateTime date = widget.movement?.date ?? DateTime.now();
+  String? accountId;
+  String? cardId;
+  List<Map<String, Object?>> accounts = [];
+  List<Map<String, Object?>> cards = [];
+  String? optionsError;
+  bool saving = false;
+  late final categoryInput = TextEditingController(text: category);
+  final categories = [
+    'Nómina',
+    'Pensión',
+    'Transporte',
+    'Alimentación',
+    'Gastos personales',
+    'Salud',
+    'Educación',
+    'Entretenimiento',
+    'Hogar',
+    'Tecnología',
+    'Otros'
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    accountId = widget.movement?.accountId;
+    cardId = widget.movement?.cardId;
+    unawaited(_loadOptions());
+  }
+
+  Future<void> _loadOptions() async {
+    try {
+      final database = context.read<FinanceProvider>().db;
+      final results = await Future.wait([
+        database.records('account'),
+        database.records('card'),
+        database.records('category'),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        accounts = results[0];
+        cards = results[1];
+        categories.addAll(
+          results[2]
+              .map((item) => (item['data'] as Map)['name'] as String)
+              .where((name) => !categories.contains(name)),
+        );
+      });
+    } catch (error) {
+      if (mounted) {
+        setState(() => optionsError = 'Opciones no sincronizadas: $error');
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    title.dispose();
+    description.dispose();
+    amount.dispose();
+    categoryInput.dispose();
+    super.dispose();
+  }
+
+  Future<void> save() async {
+    if (!form.currentState!.validate()) return;
+    setState(() => saving = true);
+    try {
+      await context.read<FinanceProvider>().save(Movement(
+          id: widget.movement?.id,
+          title: title.text.trim(),
+          category: categoryInput.text.trim(),
+          description: description.text.trim(),
+          amount: int.parse(amount.text),
+          income: income,
+          date: date,
+          accountId: accountId,
+          cardId: cardId));
+      if (mounted) Navigator.pop(context);
+    } catch (e) {
+      if (mounted)
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Error: $e')));
+    } finally {
+      if (mounted) setState(() => saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+      appBar: AppBar(
+          title: Text(widget.movement == null
+              ? 'Nuevo movimiento'
+              : 'Editar movimiento')),
+      body: Form(
+          key: form,
+          child: ListView(padding: const EdgeInsets.all(20), children: [
+            SegmentedButton<bool>(segments: const [
+              ButtonSegment(value: false, label: Text('Gasto')),
+              ButtonSegment(value: true, label: Text('Ingreso'))
+            ], selected: {
+              income
+            }, onSelectionChanged: (v) => setState(() => income = v.first)),
+            if (accounts.isNotEmpty)
+              DropdownButtonFormField<String>(
+                initialValue: accounts.any((item) => item['_id'] == accountId)
+                    ? accountId
+                    : '',
+                decoration: const InputDecoration(labelText: 'Cuenta'),
+                items: [
+                  const DropdownMenuItem(value: '', child: Text('Sin asignar')),
+                  for (final account in accounts)
+                    DropdownMenuItem(
+                      value: account['_id'] as String,
+                      child: Text((account['data'] as Map)['name'] as String),
+                    ),
+                ],
+                onChanged: (value) => setState(
+                    () => accountId = value?.isEmpty == true ? null : value),
+              ),
+            if (cards.isNotEmpty)
+              DropdownButtonFormField<String>(
+                initialValue:
+                    cards.any((item) => item['_id'] == cardId) ? cardId : '',
+                decoration: const InputDecoration(labelText: 'Tarjeta'),
+                items: [
+                  const DropdownMenuItem(value: '', child: Text('Sin tarjeta')),
+                  for (final card in cards)
+                    DropdownMenuItem(
+                      value: card['_id'] as String,
+                      child: Text((card['data'] as Map)['name'] as String),
+                    ),
+                ],
+                onChanged: (value) => setState(
+                    () => cardId = value?.isEmpty == true ? null : value),
+              ),
+            if (optionsError != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Text(
+                  '$optionsError. Puedes guardar el movimiento sin asignar una cuenta.',
+                ),
+              ),
+            TextFormField(
+                controller: title,
+                maxLength: 120,
+                decoration:
+                    const InputDecoration(labelText: 'Nombre del movimiento'),
+                validator: (v) => v == null || v.trim().isEmpty
+                    ? 'Escribe una descripción'
+                    : null),
+            TextFormField(
+                controller: amount,
+                keyboardType: TextInputType.number,
+                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                decoration: const InputDecoration(labelText: 'Valor en COP'),
+                validator: (v) {
+                  final value = int.tryParse(v ?? '');
+                  if (value == null || value <= 0) {
+                    return 'Ingresa un valor positivo';
+                  }
+                  if (value > 1000000000000) {
+                    return 'El valor supera el máximo permitido';
+                  }
+                  return null;
+                }),
+            TextFormField(
+                controller: categoryInput,
+                maxLength: 80,
+                decoration: const InputDecoration(labelText: 'Categoría'),
+                validator: (v) => v == null || v.trim().isEmpty
+                    ? 'Ingresa una categoría'
+                    : null),
+            TextFormField(
+                controller: description,
+                maxLength: 500,
+                maxLines: 3,
+                decoration:
+                    const InputDecoration(labelText: 'Descripción (opcional)')),
+            Wrap(
+                spacing: 6,
+                children: categories
+                    .map((c) => ActionChip(
+                        label: Text(c),
+                        onPressed: () =>
+                            setState(() => categoryInput.text = c)))
+                    .toList()),
+            ListTile(
+                title: Text('${date.day}/${date.month}/${date.year}'),
+                trailing: const Icon(Icons.calendar_month),
+                onTap: () async {
+                  final selected = await showDatePicker(
+                      context: context,
+                      initialDate: date,
+                      firstDate: DateTime(2000),
+                      lastDate: DateTime(2100));
+                  if (selected != null && mounted)
+                    setState(() => date = selected);
+                }),
+            const SizedBox(height: 20),
+            FilledButton(
+                onPressed: saving ? null : save, child: const Text('Guardar')),
+          ])));
+}

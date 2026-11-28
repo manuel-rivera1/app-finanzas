@@ -1,0 +1,177 @@
+import { Router } from 'express';
+import mongoose from 'mongoose';
+import FinanceItem from '../models/FinanceItem.js';
+
+const router = Router();
+const types = new Set([
+  'category',
+  'account',
+  'card',
+  'budget',
+  'goal',
+  'debt',
+  'recurring',
+  'settings',
+]);
+const integer = value => Number.isSafeInteger(value);
+const nonEmpty = (value, max = 120) =>
+  typeof value === 'string' && value.trim().length > 0 && value.length <= max;
+const date = value =>
+  typeof value === 'string' &&
+  /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+  !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) &&
+  new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+
+const validators = {
+  category: data =>
+    nonEmpty(data.name, 80) && ['income', 'expense', 'both'].includes(data.kind),
+  account: data =>
+    nonEmpty(data.name, 80) &&
+    ['cash', 'checking', 'savings', 'other'].includes(data.kind) &&
+    integer(data.initialBalance) &&
+    data.initialBalance >= 0,
+  card: data =>
+    nonEmpty(data.name, 80) &&
+    integer(data.creditLimit) &&
+    data.creditLimit >= 0 &&
+    Number.isInteger(data.closingDay) &&
+    data.closingDay >= 1 &&
+    data.closingDay <= 31 &&
+    Number.isInteger(data.dueDay) &&
+    data.dueDay >= 1 &&
+    data.dueDay <= 31,
+  budget: data =>
+    nonEmpty(data.name, 120) &&
+    integer(data.amount) &&
+    data.amount > 0 &&
+    ['monthly', 'fortnightly'].includes(data.period) &&
+    date(data.startsOn) &&
+    (data.category === '' || data.category === undefined || nonEmpty(data.category, 80)),
+  goal: data =>
+    nonEmpty(data.name, 120) &&
+    integer(data.targetAmount) &&
+    data.targetAmount > 0 &&
+    integer(data.savedAmount) &&
+    data.savedAmount >= 0 &&
+    (data.monthlyContribution === undefined ||
+      (integer(data.monthlyContribution) && data.monthlyContribution >= 0)) &&
+    (data.targetDate === '' || date(data.targetDate)),
+  debt: data =>
+    nonEmpty(data.name, 120) &&
+    integer(data.totalAmount) &&
+    data.totalAmount > 0 &&
+    integer(data.remainingAmount) &&
+    data.remainingAmount >= 0 &&
+    data.remainingAmount <= data.totalAmount &&
+    (data.dueDate === '' || date(data.dueDate)),
+  recurring: data =>
+    nonEmpty(data.name, 120) &&
+    integer(data.amount) &&
+    data.amount > 0 &&
+    nonEmpty(data.category, 80) &&
+    ['weekly', 'fortnightly', 'monthly'].includes(data.frequency) &&
+    date(data.nextDate) &&
+    typeof data.enabled === 'boolean',
+  settings: data =>
+    ['system', 'dark', 'light'].includes(data.theme) &&
+    (data.displayName === '' || nonEmpty(data.displayName, 80)),
+};
+
+router.param('type', (req, res, next, type) =>
+  types.has(type) ? next() : res.status(404).json({ error: 'Módulo no encontrado' }),
+);
+router.param('id', (req, res, next, id) =>
+  mongoose.isObjectIdOrHexString(id)
+    ? next()
+    : res.status(400).json({ error: 'ID inválido' }),
+);
+
+router.get('/:type', async (req, res) => {
+  const filter = { userId: req.user.id, type: req.params.type };
+  if (req.query.sync !== 'true') filter.deletedAt = null;
+  return res.json(await FinanceItem.find(filter).sort({ updatedAt: -1 }));
+});
+
+router.post('/:type', async (req, res) => {
+  const { data, clientId } = req.body ?? {};
+  if (
+    !data ||
+    typeof data !== 'object' ||
+    Array.isArray(data) ||
+    !validators[req.params.type](data) ||
+    (clientId !== undefined &&
+      (typeof clientId !== 'string' || clientId.length < 1 || clientId.length > 64))
+  ) {
+    return res.status(400).json({ error: 'Datos inválidos' });
+  }
+
+  const filter = {
+    userId: req.user.id,
+    type: req.params.type,
+    ...(clientId ? { clientId } : {}),
+  };
+  if (clientId) {
+    const existing = await FinanceItem.findOne(filter);
+    if (existing) return res.json(existing);
+  }
+  try {
+    return res.status(201).json(
+      await FinanceItem.create({
+        ...filter,
+        clientId,
+        data,
+      }),
+    );
+  } catch (error) {
+    if (error.code === 11000 && clientId) {
+      const existing = await FinanceItem.findOne(filter);
+      if (existing) return res.json(existing);
+    }
+    throw error;
+  }
+});
+
+router.put('/:type/:id', async (req, res) => {
+  const { data } = req.body ?? {};
+  if (
+    !data ||
+    typeof data !== 'object' ||
+    Array.isArray(data) ||
+    !validators[req.params.type](data)
+  ) {
+    return res.status(400).json({ error: 'Datos inválidos' });
+  }
+  const item = await FinanceItem.findOneAndUpdate(
+    {
+      _id: req.params.id,
+      userId: req.user.id,
+      type: req.params.type,
+      deletedAt: null,
+    },
+    { $set: { data }, $inc: { version: 1 } },
+    { new: true, runValidators: true },
+  );
+  return item ? res.json(item) : res.sendStatus(404);
+});
+
+router.delete('/:type/:id', async (req, res) => {
+  const item = await FinanceItem.findOneAndUpdate(
+    {
+      _id: req.params.id,
+      userId: req.user.id,
+      type: req.params.type,
+      deletedAt: null,
+    },
+    { $set: { deletedAt: new Date() }, $inc: { version: 1 } },
+    { new: true },
+  );
+  if (item) return res.sendStatus(204);
+  const existing = await FinanceItem.findOne({
+    _id: req.params.id,
+    userId: req.user.id,
+    type: req.params.type,
+  }).select('_id');
+  return existing ? res.sendStatus(204) : res.sendStatus(404);
+});
+
+export default router;

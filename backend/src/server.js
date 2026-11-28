@@ -1,0 +1,27 @@
+import 'dotenv/config';
+import express from 'express';
+import mongoose from 'mongoose';
+import helmet from 'helmet';
+import authRoutes from './routes/auth.js';
+import finance from './routes/finance.js';
+import movements from './routes/movements.js';
+import {requireAuth} from './middleware/auth.js';
+if(!process.env.MONGO_URI || !process.env.JWT_ACCESS_SECRET || process.env.JWT_ACCESS_SECRET.length<32) throw new Error('Configura MONGO_URI y un JWT_ACCESS_SECRET aleatorio de al menos 32 caracteres');
+const app=express();
+app.disable('x-powered-by');
+app.set('trust proxy',1);
+app.use(helmet());
+app.use(express.json({limit:'16kb'}));
+app.use('/api/auth',authRoutes);
+app.get('/health',(req,res)=>{
+ const connected=mongoose.connection.readyState===1;
+ res.status(connected?200:503).json({ok:connected,database:connected?'connected':'disconnected'});
+});
+app.use('/api/movements',requireAuth,movements);
+app.use('/api/finance',requireAuth,finance);
+app.use((err,req,res,next)=>{console.error('API error:',err.name);const bad=err.name==='ValidationError'||err.status===400;res.status(bad?400:500).json({error:bad?'Datos inválidos':'Error del servidor'});});
+await mongoose.connect(process.env.MONGO_URI);
+console.log('MongoDB Atlas conectado');
+const port=Number(process.env.PORT||3000);
+if(!Number.isInteger(port)||port<1||port>65535) throw new Error('PORT debe ser un puerto válido');
+app.listen(port,'0.0.0.0',()=>console.log(`API iniciada en puerto ${port}`));
