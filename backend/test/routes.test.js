@@ -440,6 +440,49 @@ test('finance modules validate inputs and scope reads by owner and type', async 
   }
 });
 
+test('goal metadata updates preserve savedAmount owned by the contribution ledger', async () => {
+  const originalUpdate = FinanceItem.findOneAndUpdate;
+  const goalId = '507f1f77bcf86cd799439012';
+  let saved;
+  FinanceItem.findOneAndUpdate = async (filter, update, options) => {
+    saved = { filter, update, options };
+    return { _id: goalId, data: { savedAmount: 75000 }, version: 3 };
+  };
+
+  const app = express();
+  app.use(express.json(), requireAuth, financeRoutes);
+  try {
+    await withServer(app, async baseUrl => {
+      const response = await fetch(`${baseUrl}/goal/${goalId}`, {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${createAccessToken('507f1f77bcf86cd799439011')}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          data: {
+            name: 'Viaje',
+            targetAmount: 1000000,
+            savedAmount: 0,
+            targetDate: '2027-12-31',
+          },
+        }),
+      });
+
+      assert.equal(response.status, 200);
+      assert.equal(saved.filter.userId, '507f1f77bcf86cd799439011');
+      assert.equal(saved.filter.type, 'goal');
+      assert.deepEqual(saved.update[0].$set.data.$mergeObjects[2], {
+        savedAmount: '$data.savedAmount',
+      });
+      assert.deepEqual(saved.update[0].$set.version, { $add: ['$version', 1] });
+      assert.deepEqual(saved.options, { new: true });
+    });
+  } finally {
+    FinanceItem.findOneAndUpdate = originalUpdate;
+  }
+});
+
 test('bank account and card metadata is validated without accepting full card numbers', async () => {
   const originalCreate = FinanceItem.create;
   const documents = [];

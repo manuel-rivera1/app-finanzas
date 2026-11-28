@@ -190,15 +190,35 @@ router.put('/:type/:id', async (req, res) => {
   ) {
     return res.status(400).json({ error: 'Datos inválidos' });
   }
+  const filter = {
+    _id: req.params.id,
+    userId: req.user.id,
+    type: req.params.type,
+    deletedAt: null,
+  };
+  const update =
+    req.params.type === 'goal'
+      ? [
+          {
+            $set: {
+              data: {
+                $mergeObjects: [
+                  '$data',
+                  { $literal: data },
+                  { savedAmount: '$data.savedAmount' },
+                ],
+              },
+              version: { $add: ['$version', 1] },
+            },
+          },
+        ]
+      : { $set: { data }, $inc: { version: 1 } };
   const item = await FinanceItem.findOneAndUpdate(
-    {
-      _id: req.params.id,
-      userId: req.user.id,
-      type: req.params.type,
-      deletedAt: null,
-    },
-    { $set: { data }, $inc: { version: 1 } },
-    { new: true, runValidators: true },
+    filter,
+    update,
+    Array.isArray(update)
+      ? { new: true }
+      : { new: true, runValidators: true },
   );
   return item ? res.json(item) : res.sendStatus(404);
 });

@@ -19,7 +19,7 @@ Valores permitidos: **PENDIENTE**, **EN PROGRESO**, **IMPLEMENTADO**, **PROBADO*
 | Bloque/tarea | Modelo | Backend/API | Persistencia | Interfaz | Validaciones | Pruebas | Integración / física |
 |---|---|---|---|---|---|---|---|
 | 2. Metas avanzadas y aportes/retiros/reservas/hitos | PENDIENTE; existe objetivo básico | PENDIENTE para ledger de aportes/reservas | PENDIENTE offline y Mongo ledger | EN PROGRESO: CRUD básico y simulador inicial; falta detalle premium | PENDIENTE para exceso/doble reserva y reglas contables | PENDIENTE para movimientos de ledger | PENDIENTE; física requerida para galería/notificaciones |
-| Ledger de aportes/retiros a metas | PROBADO: modelo Mongoose `GoalEntry` con idempotencia | IMPLEMENTADO: `GET/POST /api/goals/:goalId/entries`, autenticado y aislado por usuario | IMPLEMENTADO con transacción MongoDB para ledger + `savedAmount`; cola offline todavía pendiente | PENDIENTE: sin UI de aportes/retiros | PROBADO: monto entero, fecha real, saldo insuficiente e idempotencia cubiertos con mocks | PROBADO: 5 pruebas unitarias nuevas; falta integración contra MongoDB real | EN PROGRESO: verificar despliegue Render de esta nueva ruta |
+| Ledger de aportes/retiros a metas | PROBADO: modelo Mongoose `GoalEntry` con idempotencia | IMPLEMENTADO: `GET/POST /api/goals/:goalId/entries`, autenticado y aislado por usuario | IMPLEMENTADO con transacción MongoDB para ledger + `savedAmount`; cola offline todavía pendiente | PENDIENTE: sin UI de aportes/retiros | PROBADO: monto entero, fecha real, saldo insuficiente e idempotencia cubiertos con mocks | PROBADO: 6 pruebas unitarias nuevas; falta integración contra MongoDB real | EN PROGRESO: el health está bien, pero Render aún devuelve 404 para la ruta de metas |
 | 3. Categorización y contactos financieros | PENDIENTE | PENDIENTE para sincronizar reglas/contactos | PENDIENTE | PENDIENTE para bandeja y preferencias | PENDIENTE: prioridad local, confianza y no inferir motivo | PENDIENTE | No requiere prueba bancaria física para reglas locales |
 | 4. Captura bancaria Android | PENDIENTE: parser/servicio/canal Kotlin | No se enviará texto de notificación al backend | PENDIENTE: cola local cifrada | PENDIENTE: consentimiento, estado, entidades individuales | PENDIENTE: allowlist, descarte de autenticación y datos sensibles | PENDIENTE: fixtures sintéticos claramente marcados | REQUIERE VALIDACIÓN FÍSICA antes de afirmar compatibilidad |
 | 5. Bandeja de revisión | PENDIENTE | PENDIENTE para sincronización de estado | PENDIENTE local cifrado | PENDIENTE: confirmar/editar/ignorar/vincular | PENDIENTE: pendiente no altera cuentas/estadísticas | PENDIENTE | REQUIERE VALIDACIÓN FÍSICA para notifications |
@@ -37,7 +37,7 @@ Valores permitidos: **PENDIENTE**, **EN PROGRESO**, **IMPLEMENTADO**, **PROBADO*
 - [x] Exportación de movimientos a PDF, Excel y CSV; dashboard con filtros de período, comparación, resumen, pagos próximos y ocultamiento de saldos.
 - [x] El `package-lock.json` raíz sin seguimiento no tiene un `package.json` raíz y no es necesario para las dependencias (que están en `backend/package-lock.json` y `mobile/pubspec.lock`); se conserva intacto.
 - [x] Validación de transferencias y caché de lectura cifrada: `flutter analyze` limpio, 14 pruebas Flutter aprobadas y 17 pruebas backend aprobadas en ese punto.
-- [x] Validación del ledger inicial de metas: suite backend completa con 22 pruebas aprobadas; transacciones probadas con mocks, falta MongoDB real.
+- [x] Validación del ledger inicial de metas: suite backend completa con 23 pruebas aprobadas; transacciones probadas con mocks, falta MongoDB real.
 - [x] Verificación posterior a publicación: `/health` devuelve `{"ok":true,"database":"connected"}` y las rutas protegidas responden 401 sin autenticación.
 
 ## Requisitos por fase
@@ -114,7 +114,7 @@ Valores permitidos: **PENDIENTE**, **EN PROGRESO**, **IMPLEMENTADO**, **PROBADO*
 - [~] CRUD remoto básico con nombre, objetivo, ahorrado, aporte mensual estimado y fecha objetivo.
 - [x] Añadir simulador no destructivo con progreso, requerimientos diarios/semanales/quincenales/mensuales, proyección de fecha y contexto del flujo neto observado; no crea movimientos ni reservas.
 - [ ] Añadir tipos, prioridad, estados, múltiples cuentas, reserva de dinero, aportes/retiros con historial y vinculación opcional a movimientos.
-- [~] Ledger backend transaccional de aportes/retiros e idempotencia, sin representar aportes internos como gasto; falta edición/reversión, integración Mongo real y cola offline/UI.
+- [~] Ledger backend transaccional de aportes/retiros e idempotencia, sin representar aportes internos como gasto; el CRUD de edición tampoco puede sobrescribir el saldo ledger. Falta reversión, integración Mongo real y cola offline/UI.
 - [ ] Añadir hitos/submetas sin contar dos veces reservas, calendario y timeline de aportes.
 - [~] Completar escenarios alternativos, capacidad real de ahorro y viabilidad explicable; el simulador inicial por frecuencia ya existe.
 - [ ] Añadir seguimiento esperado/real, metas atrasadas/adelantadas, ordenamiento, filtros, búsqueda y notificaciones configurables.
@@ -171,7 +171,7 @@ Valores permitidos: **PENDIENTE**, **EN PROGRESO**, **IMPLEMENTADO**, **PROBADO*
 - [!] No hay evidencia de dispositivo/emulador conectado en esta auditoría; no afirmar capturas ni aprobación visual.
 
 ### Fase 24 — Calidad
-- [x] En esta continuación: `flutter analyze` limpio y `flutter test` (14) aprobados; suite backend actual `npm test` (22) aprobada.
+- [x] En esta continuación: `flutter analyze` limpio y `flutter test` (14) aprobados; suite backend actual `npm test` (23) aprobada.
 - [x] Compilar el APK ARM64 release y verificar firma v2, paquete, versión y ABI.
 - [ ] Ejecutar auditoría de dependencias/vulnerabilidades.
 - [ ] Añadir pruebas focalizadas para metas, reservas, transferencias, categorización, deduplicación, offline, conflictos y validadores nuevos.
@@ -196,5 +196,5 @@ Valores permitidos: **PENDIENTE**, **EN PROGRESO**, **IMPLEMENTADO**, **PROBADO*
 - [x] Añadir cola cifrada local de transferencias, cuentas consultables desde caché cifrada offline y aviso cuando se muestran datos cacheados.
 - [x] Verificar `flutter analyze`, 14 pruebas Flutter, 17 pruebas backend, Render `/health` y montaje autenticado de `/api/transfers`.
 - [x] Publicar el avance como commit `8bcdfbc`; preservar el `package-lock.json` raíz sin seguimiento.
-- [x] Iniciar el Bloque 2 con endpoints de aportes/retiros transaccionales e idempotentes, y cinco pruebas de backend.
-- [ ] Siguiente tarea: impedir editar `savedAmount` por el CRUD genérico, añadir reversión/edición auditable y probar transacciones contra MongoDB real antes de construir la interfaz y la cola offline.
+- [x] Iniciar el Bloque 2 con endpoints de aportes/retiros transaccionales e idempotentes; el CRUD genérico preserva `savedAmount` en ediciones posteriores.
+- [ ] Siguiente tarea: añadir reversión/edición auditable, desplegar y verificar la ruta en Render, probar transacciones contra MongoDB real y construir UI/cola offline del ledger.
