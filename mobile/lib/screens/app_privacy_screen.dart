@@ -118,12 +118,29 @@ class AppPrivacyScreen extends StatelessWidget {
               title: const Text('Bloqueo de la aplicación'),
               subtitle: const Text(
                 'Pide el PIN, patrón, contraseña o biometría segura de Android '
-                'al abrir la app o volver desde segundo plano.',
+                'al abrir la app y cuando se cumpla el tiempo de bloqueo.',
               ),
               value: settings.lockEnabled,
               onChanged: privacy.busy || !settings.deviceSecure
                   ? null
                   : privacy.setLock,
+            ),
+            if (settings.lockEnabled) Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+              child: DropdownButtonFormField<int>(
+                key: ValueKey(settings.autoLockSeconds),
+                initialValue: settings.autoLockSeconds,
+                decoration: const InputDecoration(labelText: 'Bloqueo al volver a la aplicación'),
+                items: const [
+                  DropdownMenuItem(value: 0, child: Text('Inmediatamente')),
+                  DropdownMenuItem(value: 30, child: Text('Después de 30 segundos')),
+                  DropdownMenuItem(value: 60, child: Text('Después de 1 minuto')),
+                  DropdownMenuItem(value: 300, child: Text('Después de 5 minutos')),
+                ],
+                onChanged: privacy.busy || !settings.deviceSecure ? null : (value) {
+                  if (value != null) privacy.setAutoLockSeconds(value);
+                },
+              ),
             ),
             if (!settings.deviceSecure)
               ListTile(

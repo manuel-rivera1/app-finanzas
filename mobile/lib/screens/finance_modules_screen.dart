@@ -18,6 +18,8 @@ import '../utils/money.dart';
 import '../utils/local_categorizer.dart';
 import '../utils/transfer_balance.dart';
 import 'goal_simulator_dialog.dart';
+import 'goal_overview_card.dart';
+import 'wallet_product_card.dart';
 import 'goal_detail_screen.dart';
 import 'movement_screen.dart';
 import 'transfer_screen.dart';
@@ -287,6 +289,11 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
     ],
     'goal': [
       const _FieldDefinition('name', 'Nombre'),
+      const _FieldDefinition('description', 'Descripción (opcional)', optional: true, maxLength: 500),
+      const _FieldDefinition('icon', 'Objetivo', options: goalIconKeys, defaultValue: 'general'),
+      const _FieldDefinition('priority', 'Prioridad', options: ['normal', 'high', 'low'], defaultValue: 'normal'),
+      const _FieldDefinition('status', 'Estado', options: ['active', 'paused', 'archived'], defaultValue: 'active'),
+      const _FieldDefinition('startsOn', 'Fecha inicial (opcional)', optional: true),
       const _FieldDefinition('targetAmount', 'Meta (COP)', numeric: true),
       const _FieldDefinition(
         'monthlyContribution',
@@ -349,6 +356,11 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
   List<FinancialContact> _contacts = [];
   List<ClassificationRule> _rules = [];
   List<ClassificationConflict> _directoryConflicts = [];
+  List<FinanceModulePending> _modulePending = [];
+  late final FinanceProvider _financeProvider;
+  bool _wasSyncing = false;
+  String _goalQuery = '';
+  String _goalFilter = 'current';
   DateTime _calendarDate = DateTime.now();
   final _fare = TextEditingController();
   final _tripsPerDay = TextEditingController();
@@ -357,15 +369,119 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
   @override
   void initState() {
     super.initState();
+    _financeProvider = context.read<FinanceProvider>();
+    _wasSyncing = _financeProvider.syncing;
+    _financeProvider.addListener(_onFinanceSyncChanged);
     _load();
   }
 
   @override
   void dispose() {
+    _financeProvider.removeListener(_onFinanceSyncChanged);
     _fare.dispose();
     _tripsPerDay.dispose();
     _daysPerMonth.dispose();
     super.dispose();
+  }
+
+  void _onFinanceSyncChanged() {
+    final nowSyncing = _financeProvider.syncing;
+    if (_wasSyncing && !nowSyncing && !_loading) {
+      unawaited(_refreshLocalFinanceModules());
+    }
+    _wasSyncing = nowSyncing;
+  }
+
+  Future<void> _refreshLocalFinanceModules() async {
+    if (!mounted || _loading) return;
+    try {
+      final db = _financeProvider.db;
+      final updated = <String, List<Map<String, Object?>>>{};
+      for (final type in (widget.onlyGoals ? const ['goal'] : _modules.keys).where(db.supportsOfflineRecord)) {
+        updated[type] = await db.financeModuleLocalRecords(type);
+      }
+      final pending = await db.financeModulePending();
+      if (!mounted || _loading) return;
+      setState(() {
+        _records.addAll(updated);
+        _modulePending = pending;
+      });
+    } catch (_) {
+      // A later refresh will report read/authentication errors explicitly.
+    }
+  }
+
+  Future<void> _retryModuleWrites() async {
+    try {
+      await _financeProvider.db.retryFinanceModuleWrites();
+      await _financeProvider.synchronize();
+      await _refreshLocalFinanceModules();
+    } catch (error) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(apiErrorMessage(error))),
+      );
+    }
+  }
+
+  String _modulePendingSummary(Map<String, Object?> data) => data.entries
+      .map((entry) => '${entry.key}: ${entry.value ?? '—'}').join('\n');
+
+  Future<void> _reviewModuleWrite(FinanceModulePending item) async {
+    final remoteData = item.remote?['data'];
+    final remote = remoteData is Map
+        ? _modulePendingSummary(Map<String, Object?>.from(remoteData))
+        : 'No hay una versión confirmada disponible.';
+    final choice = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(item.requiresReview ? 'Revisar cambio financiero' : 'Descartar cambio local'),
+        content: SingleChildScrollView(child: Text(
+          '${item.message ?? 'El cambio aún no fue enviado.'}\n\n'
+          'Cambio local (${item.action == 'delete' ? 'eliminar' : 'guardar'}):\n'
+          '${_modulePendingSummary(item.local)}\n\n'
+          'Servidor${item.remote?['deletedAt'] != null ? ' (eliminado)' : ''}:\n$remote',
+        )),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('Cancelar')),
+          TextButton(onPressed: () => Navigator.pop(dialogContext, false),
+            child: Text(item.remote != null ? 'Conservar servidor' : 'Descartar cambio')),
+          if (item.canKeepLocal)
+            FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('Aplicar mi cambio')),
+        ],
+      ),
+    );
+    if (!mounted || choice == null) return;
+    try {
+      await _financeProvider.db.resolveFinanceModulePending(item.type, item.id, keepLocal: choice);
+      if (item.type == 'settings' || item.type == 'recurring' || item.type == 'debt') {
+        if (mounted) await _load();
+      } else {
+        await _refreshLocalFinanceModules();
+      }
+      if (choice) unawaited(_financeProvider.synchronize());
+    } catch (error) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(apiErrorMessage(error))),
+      );
+    }
+  }
+
+  Widget _modulePendingTile(FinanceModulePending item) {
+    final label = item.local['name'] ?? item.local['displayName'] ?? _modules[item.type];
+    final action = switch (item.action) {
+      'create' => 'Alta',
+      'delete' => 'Eliminación',
+      _ => 'Edición',
+    };
+    return Card(child: ListTile(
+      leading: Icon(item.requiresReview ? Icons.sync_problem : Icons.cloud_upload_outlined),
+      title: Text('$action de $label'),
+      subtitle: Text(item.message ?? 'Guardado cifrado en el dispositivo; pendiente de sincronizar.'),
+      trailing: item.requiresReview || !item.attempted
+          ? TextButton(onPressed: () => _reviewModuleWrite(item),
+              child: Text(item.requiresReview ? 'Revisar' : 'Descartar'))
+          : const Icon(Icons.schedule),
+    ));
   }
 
   Future<void> _load() async {
@@ -377,15 +493,21 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
     try {
       final finance = context.read<FinanceProvider>();
       if (widget.onlyGoals) {
-        _records['goal'] = await finance.db.records('goal');
+        _records['goal'] = await finance.db.financeModuleManagementRecords('goal');
+        _modulePending = await finance.db.financeModulePending();
         _warning = finance.db.recordsCacheNotice;
         return;
       }
       await _readDirectory(finance);
       final unavailable = <String>[];
+      final notices = <String>{};
       for (final type in _modules.keys) {
         try {
-          _records[type] = await finance.db.records(type);
+          _records[type] = await finance.db.financeModuleManagementRecords(type);
+          final notice = finance.db.recordsCacheNotice;
+          if (notice != null && !notice.startsWith('Cambios locales pendientes')) {
+            notices.add(notice);
+          }
         } catch (error) {
           _records[type] = [];
           unavailable.add('${_modules[type]}: ${apiErrorMessage(error)}');
@@ -394,9 +516,10 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
       if (unavailable.isNotEmpty) {
         _warning =
             'Algunos módulos no tienen una copia local disponible:\n${unavailable.join('\n')}';
-      } else {
-        _warning = finance.db.recordsCacheNotice;
+      } else if (notices.isNotEmpty) {
+        _warning = notices.join('\n');
       }
+      _modulePending = await finance.db.financeModulePending();
       final settings = _records['settings']!;
       if (settings.isNotEmpty && mounted) {
         final data = settings.first['data'] as Map;
@@ -437,7 +560,9 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
         }
       }
       final now = DateTime.now();
-      for (final record in _records['card'] ?? []) {
+      for (final item in _records['card'] ?? []) {
+        final record = _confirmedForTotals(item);
+        if (record == null) continue;
         final data = Map<String, Object?>.from(record['data'] as Map);
         if (data['archived'] == true) continue;
         final dueDay = (data['dueDay'] as num).toInt();
@@ -1067,6 +1192,19 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
         child: ListView(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
           children: [
+            if (_modulePending.any((item) => item.type == type)) ...[
+              Row(children: [
+                const Expanded(child: Text('Cambios locales y revisión')),
+                TextButton(onPressed: _financeProvider.syncing ? null : _retryModuleWrites,
+                    child: const Text('Sincronizar')),
+              ]),
+              for (final item in _modulePending.where((item) => item.type == type))
+                _modulePendingTile(item),
+            ],
+            if (type == 'goal') ...[
+              _goalsHeader(),
+              const SizedBox(height: 14),
+            ],
             if (type == 'account') _accountsSummary(),
             if (type == 'account')
               const Card(
@@ -1109,29 +1247,97 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                   textAlign: TextAlign.center,
                 ),
               ),
-            for (final record in _visibleRecords(type))
+            for (final record in _visibleRecords(type)) ...[
               _recordTile(type, record),
+              const SizedBox(height: 10),
+            ],
           ],
         ),
       );
 
   List<Map<String, Object?>> _visibleRecords(String type) =>
       (_records[type] ?? []).where((record) {
+        if (type == 'goal') {
+          final data = record['data'] as Map;
+          final status = goalDisplayStatus(data, DateTime.now());
+          final matchesFilter = switch (_goalFilter) {
+            'current' => status != 'archived',
+            'all' => true,
+            _ => status == _goalFilter,
+          };
+          final query = _goalQuery.trim().toLowerCase();
+          return matchesFilter && '${data['name']} ${data['description'] ?? ''}'.toLowerCase().contains(query);
+        }
         if (type != 'account' && type != 'card') return true;
         final data = Map<String, Object?>.from(record['data'] as Map);
         return (data['archived'] == true) == _showArchivedAccounts;
       }).toList();
 
+  Widget _goalsHeader() {
+    final records = _records['goal'] ?? [];
+    final active = records.where((record) =>
+        goalDisplayStatus(record['data'] as Map, DateTime.now()) == 'active').length;
+    final completed = records.where((record) =>
+        goalDisplayStatus(record['data'] as Map, DateTime.now()) == 'completed').length;
+    final theme = Theme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(22),
+          decoration: BoxDecoration(
+            color: const Color(0xFFFFD60A),
+            borderRadius: BorderRadius.circular(24),
+          ),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text('TU FUTURO, PASO A PASO', style: TextStyle(
+                color: Color(0xFF302900), fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 1.6)),
+            const SizedBox(height: 10),
+            Text('Hazlo realidad.', style: theme.textTheme.headlineMedium?.copyWith(color: const Color(0xFF101010))),
+            const SizedBox(height: 10),
+            Text('$active activas · $completed alcanzadas', style: const TextStyle(color: Color(0xFF302900), fontWeight: FontWeight.w600)),
+          ]),
+        ),
+        const SizedBox(height: 16),
+        TextField(
+          onChanged: (value) => setState(() => _goalQuery = value),
+          decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: 'Buscar una meta'),
+        ),
+        const SizedBox(height: 10),
+        SingleChildScrollView(scrollDirection: Axis.horizontal, child: Row(children: [
+          for (final (value, label) in const [('current', 'Vigentes'), ('all', 'Todas'),
+              ('active', 'Activas'), ('paused', 'Pausadas'), ('completed', 'Alcanzadas'),
+              ('overdue', 'Vencidas'), ('archived', 'Archivadas')])
+            Padding(padding: const EdgeInsets.only(right: 8), child: ChoiceChip(
+              label: Text(label), selected: _goalFilter == value,
+              onSelected: (_) => setState(() => _goalFilter = value),
+            )),
+        ])),
+      ],
+    );
+  }
+
+  Map<String, Object?>? _confirmedForTotals(Map<String, Object?> record) {
+    if (record['localPending'] != true) return record;
+    final confirmed = record['confirmedRecord'];
+    return confirmed is Map ? Map<String, Object?>.from(confirmed) : null;
+  }
+
   Widget _accountsSummary() {
     final finance = context.watch<FinanceProvider>();
     var totalBalance = 0;
-    for (final account in _records['account'] ?? []) {
+    for (final item in _records['account'] ?? []) {
+      final account = _confirmedForTotals(item);
+      if (account == null) continue;
       final data = Map<String, Object?>.from(account['data'] as Map);
       if (data['archived'] == true) continue;
       totalBalance += _calculatedAccountBalance(account, finance);
     }
     var availableCredit = 0;
-    for (final card in _records['card'] ?? []) {
+    for (final item in _records['card'] ?? []) {
+      final card = _confirmedForTotals(item);
+      if (card == null) continue;
       final data = Map<String, Object?>.from(card['data'] as Map);
       if (data['archived'] == true) continue;
       final used = finance.movements
@@ -1156,6 +1362,8 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
             Text('Saldo calculado: ${money(totalBalance)}'),
             Text('Cupo disponible estimado: ${money(availableCredit)}'),
             Text('Movimientos vinculados: $linkedMovementCount'),
+            if (_modulePending.any((item) => item.type == 'account' || item.type == 'card'))
+              const Text('Los cambios pendientes de cuentas y tarjetas no modifican aún estos totales.'),
           ],
         ),
       ),
@@ -1164,6 +1372,15 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
 
   Widget _recordTile(String type, Map<String, Object?> record) {
     final data = Map<String, Object?>.from(record['data'] as Map);
+    if (type == 'goal') {
+      return GoalOverviewCard(
+        record: record,
+        onOpen: record['localPending'] == true ? null : () => _openGoalDetail(record),
+        onEdit: () => _edit(type, record),
+        onSimulate: () => _showGoalSimulator(data),
+        onDeleteDraft: (record['_id'] as String).startsWith('draft-') ? () => _delete(type, record) : null,
+      );
+    }
     final finance = context.watch<FinanceProvider>();
     var spending = 0;
     for (final movement in finance.movements) {
@@ -1179,42 +1396,31 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
         : data['name'] as String? ??
             data['displayName'] as String? ??
             _modules[type]!;
-    final details = <String>[];
+    if (type == 'account' || type == 'card') {
+      final card = type == 'card';
+      final draft = (record['_id'] as String).startsWith('draft-');
+      return WalletProductCard(
+        record: record, isCard: card, title: title,
+        institutionLabel: _institutionLabel(data['institution'] as String? ?? 'other'),
+        balance: card ? ((data['creditLimit'] as num?)?.toInt() ?? 0) - spending
+            : _calculatedAccountBalance(record, finance),
+        spending: spending,
+        onOpen: draft ? null : () => _showMovements(type, record, title),
+        onEdit: () => _edit(type, record),
+        onArchive: () => _setArchived(type, record, data['archived'] != true),
+        onDeleteDraft: draft ? () => _delete(type, record) : null,
+      );
+    }
+    final details = <String>[
+      if (record['localReview'] == true) 'Requiere revisión'
+      else if (record['localPending'] == true) 'Pendiente de sincronizar',
+    ];
     final institution = data['institution'] as String?;
     if (institution != null && institution != 'other') {
       details.add(_institutionLabel(institution));
     }
     final last4 = data['last4'] as String?;
     if (last4 != null && last4.isNotEmpty) details.add('•••• $last4');
-    if (type == 'account') {
-      final linkedMovements = finance.movements
-          .where((movement) => movement.accountId == record['_id'])
-          .toList();
-      final initialBalance = (data['initialBalance'] as num?)?.toInt() ?? 0;
-      final calculatedBalance = _calculatedAccountBalance(record, finance);
-      details.add('Saldo inicial: ${money(initialBalance)}');
-      details.add('Saldo calculado: ${money(calculatedBalance)}');
-      if (data['verifiedBalance'] is num) {
-        final verified = (data['verifiedBalance'] as num).toInt();
-        final verifiedOn = data['verifiedOn'] as String? ?? '';
-        details.add(
-          'Saldo verificado: ${money(verified)}'
-          '${verifiedOn.isEmpty ? '' : ' ($verifiedOn)'}',
-        );
-        details.add('Diferencia: ${money(verified - calculatedBalance)}');
-      }
-      details.add('Movimientos: ${linkedMovements.length}');
-      if (data['archived'] == true) details.add('Archivada');
-    }
-    if (type == 'card') {
-      final creditLimit = (data['creditLimit'] as num?)?.toInt() ?? 0;
-      details.add('Cupo: ${money(creditLimit)}');
-      details.add('Disponible estimado: ${money(creditLimit - spending)}');
-      details.add('Uso registrado: ${money(spending)}');
-      details.add('Corte: día ${data['closingDay']}');
-      details.add('Pago: día ${data['dueDay']}');
-      if (data['archived'] == true) details.add('Archivada');
-    }
     if (type == 'budget') {
       final range = BudgetPeriod.range(data, DateTime.now());
       final used = range == null
@@ -1227,17 +1433,6 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
             );
       details.add(
           'Usado: ${money(used)} / ${money((data['amount'] as num).toInt())}');
-    }
-    if (type == 'goal') {
-      final saved = (data['savedAmount'] as num).toInt();
-      final target = (data['targetAmount'] as num).toInt();
-      final progress = (saved / target * 100).clamp(0, 100).round();
-      details.add('Avance: $progress% · Restan ${money(target - saved)}');
-      final contribution = (data['monthlyContribution'] as num?)?.toInt() ?? 0;
-      if (contribution > 0 && target > saved) {
-        final months = ((target - saved) / contribution).ceil();
-        details.add('Proyección: $months meses con tu aporte estimado');
-      }
     }
     for (final entry in data.entries) {
       if (const {
@@ -1276,11 +1471,6 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
       child: Column(
         children: [
           ListTile(
-            onTap: type == 'account' || type == 'card'
-                ? () => _showMovements(type, record, title)
-                : type == 'goal'
-                    ? () => _openGoalDetail(record)
-                    : null,
             leading: CircleAvatar(
               backgroundColor:
                   _institutionColor(institution).withValues(alpha: 0.18),
@@ -1299,34 +1489,13 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
               onSelected: (action) {
                 if (action == 'edit') _edit(type, record);
                 if (action == 'delete') _delete(type, record);
-                if (action == 'archive') _setArchived(type, record, true);
-                if (action == 'activate') _setArchived(type, record, false);
               },
               itemBuilder: (_) => [
                 const PopupMenuItem(value: 'edit', child: Text('Editar')),
-                if (type == 'account' || type == 'card')
-                  PopupMenuItem(
-                    value: data['archived'] == true ? 'activate' : 'archive',
-                    child: Text(
-                      data['archived'] == true ? 'Reactivar' : 'Archivar',
-                    ),
-                  ),
                 const PopupMenuItem(value: 'delete', child: Text('Eliminar')),
               ],
             ),
           ),
-          if (type == 'goal')
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
-              child: Align(
-                alignment: Alignment.centerRight,
-                child: OutlinedButton.icon(
-                  onPressed: () => _showGoalSimulator(data),
-                  icon: const Icon(Icons.calculate_outlined),
-                  label: const Text('Simular ahorro'),
-                ),
-              ),
-            ),
         ],
       ),
     );
@@ -1496,11 +1665,10 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
     try {
       final data = Map<String, Object?>.from(record['data'] as Map)
         ..['archived'] = archived;
-      await context.read<FinanceProvider>().db.saveRecord(
-            type,
-            id: record['_id'] as String?,
-            data: data,
-          );
+      final finance = context.read<FinanceProvider>();
+      await finance.db.saveRecord(type, id: record['_id'] as String?,
+          baseVersion: record['version'] as int?, data: data);
+      unawaited(finance.synchronize());
       await _load();
     } catch (error) {
       if (mounted) {
@@ -1561,6 +1729,14 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
         ));
       }
     }
+    for (final record in _records['goal'] ?? []) {
+      final data = record['data'] as Map;
+      if (goalDisplayStatus(data, DateTime.now()) != 'active') continue;
+      final date = DateTime.tryParse(data['targetDate'] as String? ?? '');
+      if (date != null) events.add((date: date,
+          title: 'Meta: ${data['name']}',
+          subtitle: 'Fecha objetivo · ${record['localPending'] == true ? 'Pendiente de sincronizar' : 'Planificada'}'));
+    }
     events.sort((left, right) => left.date.compareTo(right.date));
     final selectedEvents = events
         .where(
@@ -1580,13 +1756,13 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
           onDateChanged: (value) => setState(() => _calendarDate = value),
         ),
         Text(
-          'Pagos del ${_calendarDate.day}/${_calendarDate.month}/${_calendarDate.year}',
+          'Agenda del ${_calendarDate.day}/${_calendarDate.month}/${_calendarDate.year}',
           style: Theme.of(context).textTheme.titleMedium,
         ),
         if (selectedEvents.isEmpty)
           const Padding(
             padding: EdgeInsets.all(20),
-            child: Text('No tienes pagos registrados para esta fecha.'),
+            child: Text('No tienes pagos ni metas programados para esta fecha.'),
           ),
         for (final event in selectedEvents)
           ListTile(
@@ -2034,7 +2210,13 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                                   (option) => DropdownMenuItem(
                                     value: option,
                                     child: Text(
-                                      field.key == 'institution'
+                                      type == 'goal' && field.key == 'icon'
+                                          ? goalIconLabel(option)
+                                          : type == 'goal' && field.key == 'priority'
+                                              ? goalPriorityLabel(option)
+                                              : type == 'goal' && field.key == 'status'
+                                                  ? goalStatusLabel(option)
+                                                  : field.key == 'institution'
                                           ? _institutionLabel(option)
                                           : field.key == 'period' ||
                                                   field.key == 'frequency'
@@ -2091,6 +2273,12 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                               }
                               if (field.key == 'category' && text.isEmpty) {
                                 return 'Ingresa una categoría';
+                              }
+                              if (type == 'goal' && (field.key == 'startsOn' || field.key == 'targetDate') && text.isNotEmpty) {
+                                if (BudgetPeriod.parseDate(text) == null) return 'Ingresa una fecha válida (AAAA-MM-DD)';
+                                final start = BudgetPeriod.parseDate(controllers['startsOn']?.text.trim());
+                                final end = BudgetPeriod.parseDate(controllers['targetDate']?.text.trim());
+                                if (start != null && end != null && end.isBefore(start)) return 'La fecha objetivo debe ser posterior o igual al inicio';
                               }
                               if (type == 'budget' &&
                                   (field.key == 'startsOn' ||
@@ -2177,7 +2365,8 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                               );
                             } else {
                               final text = controllers[field.key]!.text.trim();
-                              if (field.optional && text.isEmpty) continue;
+                              if (field.optional && text.isEmpty &&
+                                  !(type == 'goal' && const {'description', 'startsOn'}.contains(field.key))) continue;
                               data[field.key] = text;
                             }
                           }
@@ -2185,11 +2374,16 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                             data['savedAmount'] =
                                 (previous['savedAmount'] as num?)?.toInt() ?? 0;
                           }
-                          await context.read<FinanceProvider>().db.saveRecord(
+                          final finance = context.read<FinanceProvider>();
+                          await finance.db.saveRecord(
                                 type,
                                 id: record?['_id'] as String?,
+                                baseVersion: record?['version'] as int?,
                                 data: data,
                               );
+                          if (finance.db.supportsOfflineRecord(type)) {
+                            unawaited(finance.synchronize());
+                          }
                           if (dialogContext.mounted) {
                             Navigator.pop(dialogContext, true);
                           }
@@ -2244,10 +2438,12 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
     );
     if (confirmed != true || !mounted) return;
     try {
-      await context
-          .read<FinanceProvider>()
-          .db
-          .removeRecord(type, record['_id'] as String);
+      final finance = context.read<FinanceProvider>();
+      await finance.db.removeRecord(type, record['_id'] as String,
+          baseVersion: record['version'] as int?);
+      if (finance.db.supportsOfflineRecord(type)) {
+        unawaited(finance.synchronize());
+      }
       await _load();
     } catch (error) {
       if (mounted) {

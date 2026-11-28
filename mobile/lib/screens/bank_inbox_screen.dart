@@ -1,4 +1,6 @@
 import 'package:material_ui/material_ui.dart';
+
+import '../theme/section_banner.dart';
 import 'package:provider/provider.dart';
 
 import '../models/bank_review.dart';
@@ -44,6 +46,8 @@ class _BankInboxScreenState extends State<BankInboxScreen> {
           physics: const AlwaysScrollableScrollPhysics(),
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
           children: [
+            const SectionBanner(title: 'Revisión bancaria', subtitle: 'Confirma los movimientos detectados antes de incorporarlos.', icon: Icons.account_balance_outlined),
+            const SizedBox(height: 14),
             if (inbox.captureSupported) _captureSettings(inbox),
             if (inbox.captureError case final error?)
               ListTile(

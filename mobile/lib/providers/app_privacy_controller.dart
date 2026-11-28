@@ -5,7 +5,7 @@ import 'package:flutter/widgets.dart';
 import '../services/app_privacy_service.dart';
 
 class AppPrivacyController extends ChangeNotifier with WidgetsBindingObserver {
-  AppPrivacyController() {
+  AppPrivacyController({Duration Function()? elapsed}) : _elapsedOverride = elapsed {
     if (AppPrivacyService.supported) {
       WidgetsBinding.instance.addObserver(this);
       unawaited(load());
@@ -13,6 +13,11 @@ class AppPrivacyController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   final _service = const AppPrivacyService();
+  final _clock = Stopwatch()..start();
+  final Duration Function()? _elapsedOverride;
+  Duration get _elapsed => _elapsedOverride?.call() ?? _clock.elapsed;
+  Duration? _backgroundSince;
+  Duration? _verifiedAt;
   bool _locked = false;
   bool _foreground = true;
   bool _verifiedAwaitingResume = false;
@@ -22,7 +27,8 @@ class AppPrivacyController extends ChangeNotifier with WidgetsBindingObserver {
   String? error;
 
   bool get obscured =>
-      AppPrivacyService.supported && (settings == null || _locked);
+      AppPrivacyService.supported && (settings == null || _locked ||
+          (!_foreground && settings?.lockEnabled == true));
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -30,18 +36,30 @@ class AppPrivacyController extends ChangeNotifier with WidgetsBindingObserver {
       case AppLifecycleState.hidden:
       case AppLifecycleState.paused:
       case AppLifecycleState.detached:
+        if (_foreground) _backgroundSince = _elapsed;
         _foreground = false;
-        if (settings?.lockEnabled == true && !_locked) {
-          _locked = true;
+        if (settings?.lockEnabled == true) {
+          if (settings!.autoLockSeconds == 0 || state == AppLifecycleState.detached) {
+            _locked = true;
+          }
           _notify();
         }
       case AppLifecycleState.resumed:
+        final background = _backgroundSince;
+        final verifiedAt = _verifiedAt;
         _foreground = true;
-        if (_verifiedAwaitingResume) {
-          _verifiedAwaitingResume = false;
-          _locked = false;
-          _notify();
+        _backgroundSince = null;
+        if (settings?.lockEnabled == true && background != null &&
+            _elapsed - background >= Duration(seconds: settings!.autoLockSeconds)) {
+          _locked = true;
         }
+        if (_verifiedAwaitingResume && verifiedAt != null &&
+            _elapsed - verifiedAt < const Duration(seconds: 15)) {
+          _locked = false;
+        }
+        _verifiedAwaitingResume = false;
+        _verifiedAt = null;
+        _notify();
         unawaited(load());
       case AppLifecycleState.inactive:
         break;
@@ -54,7 +72,7 @@ class AppPrivacyController extends ChangeNotifier with WidgetsBindingObserver {
         settings = current;
         if (!current.lockEnabled) {
           _locked = false;
-        } else if (previous?.lockEnabled != true || !_foreground) {
+        } else if (previous?.lockEnabled != true || !current.deviceSecure || !_foreground) {
           _locked = true;
         }
       });
@@ -66,6 +84,7 @@ class AppPrivacyController extends ChangeNotifier with WidgetsBindingObserver {
             _locked = false;
           } else {
             _verifiedAwaitingResume = true;
+            _verifiedAt = _elapsed;
           }
         } else {
           settings = await _service.settings();
@@ -84,6 +103,21 @@ class AppPrivacyController extends ChangeNotifier with WidgetsBindingObserver {
         settings = current;
         _locked = current.lockEnabled && !_foreground;
         _verifiedAwaitingResume = _locked;
+        _verifiedAt = _locked ? _elapsed : null;
+      });
+
+  Future<void> setAutoLockSeconds(int seconds) => _run(() async {
+        if (obscured || settings?.lockEnabled != true ||
+            !AppPrivacySettings.allowedLockDelays.contains(seconds)) return;
+        if (!await _service.setAutoLockSeconds(seconds)) {
+          settings = await _service.settings();
+          error = 'Confirma tu identidad para cambiar el bloqueo.';
+          return;
+        }
+        settings = await _service.settings();
+        _locked = !_foreground;
+        _verifiedAwaitingResume = _locked;
+        _verifiedAt = _locked ? _elapsed : null;
       });
 
   Future<void> setHideScreen(bool enabled) => _run(() async {

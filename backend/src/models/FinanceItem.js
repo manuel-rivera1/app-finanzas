@@ -25,6 +25,8 @@ const schema = new mongoose.Schema(
     clientId: { type: String, trim: true, maxlength: 64 },
     version: { type: Number, required: true, default: 1, min: 1 },
     deletedAt: { type: Date, default: null },
+    lastMutationId: { type: String, maxlength: 64 },
+    lastMutationHash: { type: String, maxlength: 64 },
     data: { type: mongoose.Schema.Types.Mixed, required: true },
   },
   { timestamps: true },

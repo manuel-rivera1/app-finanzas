@@ -30,6 +30,7 @@ part 'bank_inbox_store.dart';
 part 'classification_store.dart';
 part 'csv_import_store.dart';
 part 'goal_milestones_store.dart';
+part 'finance_module_queue.dart';
 
 class FinanceDatabase {
   static const _encryptionKey = 'financontrol.localDataKey';
@@ -47,6 +48,7 @@ class FinanceDatabase {
   late final Future<Database> _database = _openDatabase();
   Future<SecretKey>? _localKey;
   Future<void>? _syncInFlight;
+  Future<void> _financeNetworkTail = Future<void>.value();
   DateTime? nextRetryAt;
   String? syncError;
   String? recordsCacheNotice;
@@ -75,7 +77,7 @@ class FinanceDatabase {
         _databasePath ?? p.join(await getDatabasesPath(), 'financontrol.db');
     return openDatabase(
       path,
-      version: 11,
+      version: 12,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE movements (
@@ -181,6 +183,7 @@ class FinanceDatabase {
         ''');
         await _addDirectorySyncColumns(db);
         await _createBankReviewTable(db);
+        await _createFinanceModuleQueue(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -288,6 +291,7 @@ class FinanceDatabase {
         }
         if (oldVersion < 10) await _addDirectorySyncColumns(db);
         if (oldVersion < 11) await _createBankReviewTable(db);
+        if (oldVersion < 12) await _createFinanceModuleQueue(db);
       },
     );
   }
@@ -1413,6 +1417,10 @@ class FinanceDatabase {
   }
 
   Future<List<Map<String, Object?>>> records(String type) async {
+    if (this.supportsOfflineRecord(type)) {
+      return this._queuedModuleRecords(type,
+          includePending: !_referenceFinanceTypes.contains(type));
+    }
     try {
       if (!await _isOnline()) {
         throw const SocketException('Sin conexión de red');
@@ -1451,6 +1459,7 @@ class FinanceDatabase {
     final database = await _database;
     Future<void> cache(DatabaseExecutor executor) async {
       if (type == 'goal') {
+        await this._preserveQueuedGoalLedger(executor, accountId, records);
         await this._mergeCachedGoalMilestones(executor, accountId, records);
       }
       await executor.insert(
@@ -1496,7 +1505,12 @@ class FinanceDatabase {
     String type, {
     String? id,
     required Map<String, Object?> data,
+    int? baseVersion,
   }) async {
+    if (this.supportsOfflineRecord(type)) {
+      await this._queueModuleWrite(type, id, data, baseVersion);
+      return;
+    }
     final body = jsonEncode({'data': data});
     final response = await _request(
       (token) => id == null
@@ -1518,7 +1532,11 @@ class FinanceDatabase {
     _check(response);
   }
 
-  Future<void> removeRecord(String type, String id) async {
+  Future<void> removeRecord(String type, String id, {int? baseVersion}) async {
+    if (this.supportsOfflineRecord(type)) {
+      await this._queueModuleWrite(type, id, null, baseVersion);
+      return;
+    }
     final response = await _request(
       (token) => http
           .delete(_financeUri(type, id), headers: _headers(token))
@@ -1539,6 +1557,7 @@ class FinanceDatabase {
     syncError = null;
     nextRetryAt = null;
     try {
+      await this._pushPendingFinanceModules(await _requiredAccountId());
       for (var pass = 0; pass < 10; pass++) {
         await _pushPending();
         await _pushPendingTransfers();
@@ -1598,6 +1617,8 @@ class FinanceDatabase {
           +
           (SELECT COUNT(*) FROM financial_contacts
             WHERE account_id = ? AND mutation_id IS NOT NULL)
+          +
+          (SELECT COUNT(*) FROM finance_module_queue WHERE account_id = ?)
           AS count,
           (SELECT COUNT(*) FROM transfers
             WHERE account_id = ? AND pending_action = 'conflict')
@@ -1613,6 +1634,8 @@ class FinanceDatabase {
           +
           (SELECT COUNT(*) FROM financial_contacts
             WHERE account_id = ? AND conflict_payload IS NOT NULL)
+          +
+          (SELECT COUNT(*) FROM finance_module_queue WHERE account_id = ? AND state = 'review')
           AS conflict_count,
           (SELECT MIN(retry_at) FROM (
             SELECT retry_at FROM movements
@@ -1632,8 +1655,10 @@ class FinanceDatabase {
             UNION ALL
             SELECT retry_at FROM financial_contacts
               WHERE account_id = ? AND mutation_id IS NOT NULL AND conflict_payload IS NULL
+            UNION ALL
+            SELECT retry_at FROM finance_module_queue WHERE account_id = ? AND state = 'pending'
           )) AS retry_at''',
-        List<String>.filled(17, accountId),
+        List<String>.filled(20, accountId),
       );
       if ((pending.first['count'] as int) > 0) {
         final retryAt = pending.first['retry_at'] as int?;
@@ -1641,7 +1666,7 @@ class FinanceDatabase {
             ? null
             : DateTime.fromMillisecondsSinceEpoch(retryAt);
         syncError = (pending.first['conflict_count'] as int) > 0
-            ? 'Hay cambios en conflicto. Revisa transferencias, metas o contactos y reglas.'
+            ? 'Hay cambios en conflicto. Revisa transferencias, metas, contactos, reglas o los módulos de Finanzas.'
             : 'Hay cambios pendientes. Se conservaron en este dispositivo y se reintentarán automáticamente.';
       } else {
         nextRetryAt = null;

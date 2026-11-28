@@ -12,7 +12,9 @@ import '../utils/goal_pace.dart';
 import '../utils/goal_projection.dart';
 import '../utils/money.dart';
 import 'goal_milestones_panel.dart';
+import 'goal_calendar_panel.dart';
 import 'goal_simulator_dialog.dart';
+import 'goal_overview_card.dart';
 
 class GoalDetailScreen extends StatefulWidget {
   const GoalDetailScreen({
@@ -766,6 +768,8 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
           padding: const EdgeInsets.fromLTRB(20, 12, 20, 36),
           children: [
             _hero(name, data, progress, remaining),
+            if ((data['description'] as String? ?? '').isNotEmpty)
+              Padding(padding: const EdgeInsets.only(top: 12), child: Text(data['description'] as String)),
             const SizedBox(height: 16),
             Row(
               children: [
@@ -817,6 +821,10 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
                 ],
               ),
             ),
+            if (projection != null && !projection.deadlinePassed) ...[
+              const SizedBox(height: 12),
+              _contributionPlan(projection),
+            ],
             const SizedBox(height: 12),
             GoalMilestonesPanel(
               items: GoalMilestone.readList(data['milestones']),
@@ -826,6 +834,13 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
             ),
             const SizedBox(height: 12),
             _reservationPanel(),
+            const SizedBox(height: 12),
+            FutureBuilder<List<GoalEntry>>(
+              future: _entries,
+              builder: (context, snapshot) => snapshot.hasData && !snapshot.hasError
+                  ? GoalCalendarPanel(entries: snapshot.data!)
+                  : const SizedBox.shrink(),
+            ),
             const SizedBox(height: 20),
             Text('Actividad', style: Theme.of(context).textTheme.titleLarge),
             const SizedBox(height: 8),
@@ -873,12 +888,36 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
     );
   }
 
+  Widget _contributionPlan(GoalProjection projection) {
+    final theme = Theme.of(context);
+    return Card(child: Padding(padding: const EdgeInsets.all(18), child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('Tu plan de ahorro', style: theme.textTheme.titleLarge),
+        const SizedBox(height: 6),
+        Text('Aportes requeridos para alcanzar el objetivo en la fecha elegida. No crean movimientos.', style: theme.textTheme.bodySmall),
+        const SizedBox(height: 14),
+        for (final (label, amount) in [
+          ('Cada día', projection.dailyContribution),
+          ('Cada semana', projection.weeklyContribution),
+          ('Cada 14 días', projection.fortnightlyContribution),
+          ('Cada mes', projection.monthlyContribution),
+        ]) Padding(padding: const EdgeInsets.symmetric(vertical: 7), child: Row(children: [
+          Expanded(child: Text(label)),
+          Flexible(child: Text(amount == null ? '—' : money(amount), textAlign: TextAlign.end,
+            style: theme.textTheme.titleMedium)),
+        ])),
+      ],
+    )));
+  }
+
   Widget _paceTile(DateTime? targetDate) => FutureBuilder<List<GoalEntry>>(
         future: _entries,
         builder: (context, snapshot) {
           final entries = snapshot.data;
           if (entries == null) return const SizedBox.shrink();
           final createdAt =
+              DateTime.tryParse(_data['startsOn'] as String? ?? '') ??
               DateTime.tryParse(_goal['createdAt'] as String? ?? '')?.toLocal();
           final pace = GoalPace.calculate(
             target: _target,
@@ -1056,22 +1095,24 @@ class _GoalDetailScreenState extends State<GoalDetailScreen> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        (data['priority'] as String? ?? 'Objetivo personal')
-                            .toUpperCase(),
+                        'PRIORIDAD ${goalPriorityLabel(data['priority'] as String?).toUpperCase()}',
                         style: Theme.of(context).textTheme.labelSmall?.copyWith(
                               letterSpacing: 1.2,
                               fontWeight: FontWeight.w700,
                             ),
                       ),
                       const SizedBox(height: 8),
-                      Text(name,
-                          style: Theme.of(context).textTheme.headlineSmall),
+                      Icon(goalIcon(data['icon'] as String?), size: 32),
+                      const SizedBox(height: 8),
+                      Text(name, style: Theme.of(context).textTheme.headlineSmall),
+                      Text(goalStatusLabel(goalDisplayStatus(data, DateTime.now())),
+                          style: Theme.of(context).textTheme.bodySmall),
                     ],
                   ),
                 ),
                 TweenAnimationBuilder<double>(
                   tween: Tween(begin: 0, end: progress),
-                  duration: const Duration(milliseconds: 650),
+                  duration: MediaQuery.of(context).disableAnimations ? Duration.zero : const Duration(milliseconds: 650),
                   curve: Curves.easeOutCubic,
                   builder: (context, value, _) => SizedBox(
                     width: 82,

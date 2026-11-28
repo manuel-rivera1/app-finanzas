@@ -6,9 +6,11 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 import { createAccessToken, requireAuth } from '../src/middleware/auth.js';
 import ClassificationRecord from '../src/models/ClassificationRecord.js';
 import Movement from '../src/models/Movement.js';
+import FinanceItem from '../src/models/FinanceItem.js';
 import MovementConflict from '../src/models/MovementConflict.js';
 import classification from '../src/routes/classification.js';
 import movements from '../src/routes/movements.js';
+import finance from '../src/routes/finance.js';
 
 process.env.JWT_ACCESS_SECRET = 'test-secret-with-at-least-thirty-two-characters';
 
@@ -21,10 +23,11 @@ let baseUrl;
 before(async () => {
   database = await MongoMemoryServer.create();
   await mongoose.connect(database.getUri('financontrol_classification_test'));
-  await Promise.all([ClassificationRecord.init(), Movement.init(), MovementConflict.init()]);
+  await Promise.all([ClassificationRecord.init(), Movement.init(), MovementConflict.init(), FinanceItem.init()]);
   const app = express();
   app.use(express.json(), requireAuth);
   app.use('/movements', movements);
+  app.use('/finance', finance);
   app.use(classification);
   server = await new Promise(resolve => {
     const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
@@ -279,4 +282,59 @@ test('replaying a CSV creation preserves the version edited on another device', 
   assert.equal(existing._importAlreadyExists, true);
   assert.equal(existing.version, 2);
   assert.equal(existing.amount, 25000);
+});
+
+
+// Shares the existing isolated MongoDB process; never uses Atlas production.
+test('versioned finance writes are idempotent, owner-scoped and preserve tombstones', async () => {
+  const request = (path, method = 'GET', body, user = owner) =>
+    fetch(`${baseUrl}/finance/${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${createAccessToken(user)}`,
+        'Content-Type': 'application/json',
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  const draft = {
+    clientId: 'draft-versioned-test',
+    data: { name: 'Presupuesto de prueba', amount: 10000, period: 'weekly', startsOn: '2026-11-28' },
+  };
+  const created = await request('budget/versioned', 'POST', draft);
+  assert.equal(created.status, 201);
+  assert.equal(created.headers.get('x-financontrol-finance-protocol'), '1');
+  const record = await created.json();
+  assert.equal(record.version, 1);
+  const replayCreate = await request('budget/versioned', 'POST', draft);
+  assert.equal(replayCreate.status, 200);
+  assert.equal((await replayCreate.json())._id, record._id);
+  const path = `budget/${record._id}/versioned`;
+  assert.equal((await request('budget/versioned', 'POST', { data: draft.data })).status, 400);
+  assert.equal((await request(path, 'PUT', { data: draft.data })).status, 400);
+  const edit = { baseVersion: 1, mutationId: 'edit-1', data: { ...draft.data, amount: 20000 } };
+  assert.equal((await request(path, 'PUT', edit, otherUser)).status, 404);
+  const edited = await request(path, 'PUT', edit);
+  assert.equal(edited.status, 200);
+  assert.equal((await edited.json()).version, 2);
+  const replayEdit = await request(path, 'PUT', edit);
+  assert.equal(replayEdit.status, 200);
+  assert.equal((await replayEdit.json()).version, 2);
+  const stale = await request(path, 'PUT', { ...edit, mutationId: 'edit-2' });
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json()).current.data.amount, 20000);
+  assert.equal((await request(path, 'PUT', { ...edit, data: draft.data })).status, 409);
+  assert.equal((await request(path, 'DELETE', { baseVersion: 1, mutationId: 'delete-old' })).status, 409);
+  assert.equal((await request(path, 'DELETE', { baseVersion: 2, mutationId: 'delete-1' }, otherUser)).status, 404);
+  const remove = { baseVersion: 2, mutationId: 'delete-1' };
+  assert.equal((await request(path, 'DELETE', remove)).status, 204);
+  assert.equal((await request(path, 'DELETE', remove)).status, 204);
+  const visible = await (await request('budget')).json();
+  assert.equal(visible.some(item => item._id === record._id), false);
+  const tombstones = await (await request('budget?sync=true')).json();
+  const deleted = tombstones.find(item => item._id === record._id);
+  assert.equal(deleted.version, 3);
+  assert.ok(deleted.deletedAt);
+  assert.equal((await request(path, 'PUT', { ...edit, baseVersion: 3, mutationId: 'resurrect' })).status, 409);
+  const foreign = await (await request('budget?sync=true', 'GET', undefined, otherUser)).json();
+  assert.equal(foreign.some(item => item._id === record._id), false);
 });

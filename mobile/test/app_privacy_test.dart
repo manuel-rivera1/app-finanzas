@@ -45,6 +45,37 @@ void main() {
     expect(privacy.obscured, isFalse);
   });
 
+  testWidgets('configurable grace period still hides the app and locks on expiry', (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'unlock') return true;
+      return {'lockEnabled': true, 'hideScreen': false, 'deviceSecure': true, 'autoLockSeconds': 60};
+    });
+    var elapsed = Duration.zero;
+    final privacy = AppPrivacyController(elapsed: () => elapsed);
+    addTearDown(privacy.dispose);
+    await tester.pump();
+    expect(privacy.obscured, isTrue);
+    await privacy.unlock();
+    expect(privacy.obscured, isFalse);
+    privacy.didChangeAppLifecycleState(AppLifecycleState.hidden);
+    expect(privacy.obscured, isTrue);
+    elapsed = const Duration(seconds: 30);
+    privacy.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(privacy.obscured, isFalse);
+    privacy.didChangeAppLifecycleState(AppLifecycleState.hidden);
+    elapsed = const Duration(seconds: 90);
+    privacy.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(privacy.obscured, isTrue);
+  });
+
   testWidgets('screen privacy can be configured independently of app lock',
       (tester) async {
     var hideScreen = false;

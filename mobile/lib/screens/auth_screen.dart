@@ -1,4 +1,6 @@
 import 'package:material_ui/material_ui.dart';
+
+import '../theme/section_banner.dart';
 import 'package:provider/provider.dart';
 
 import '../providers/auth_provider.dart';
@@ -37,6 +39,8 @@ class _AuthScreenState extends State<AuthScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  const SectionBanner(title: 'Tu dinero, tus decisiones', subtitle: 'Organiza tus finanzas y construye tus metas.', icon: Icons.trending_up_rounded),
+                  const SizedBox(height: 24),
                   Center(
                     child: Container(
                       width: 72,

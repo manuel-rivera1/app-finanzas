@@ -6,11 +6,14 @@ class AppPrivacySettings {
     this.lockEnabled = false,
     this.hideScreen = false,
     this.deviceSecure = false,
+    this.autoLockSeconds = 0,
   });
 
   final bool lockEnabled;
   final bool hideScreen;
   final bool deviceSecure;
+  final int autoLockSeconds;
+  static const allowedLockDelays = {0, 30, 60, 300};
 }
 
 class AppPrivacyService {
@@ -22,17 +25,19 @@ class AppPrivacyService {
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
   Future<AppPrivacySettings> settings() async {
-    final values = await _channel.invokeMapMethod<String, bool>('getSettings');
+    final values = await _channel.invokeMapMethod<String, Object?>('getSettings');
     final lockEnabled = values?['lockEnabled'];
     final hideScreen = values?['hideScreen'];
     final deviceSecure = values?['deviceSecure'];
-    if (lockEnabled == null || hideScreen == null || deviceSecure == null) {
+    if (lockEnabled is! bool || hideScreen is! bool || deviceSecure is! bool) {
       throw StateError('Privacidad de Android no disponible');
     }
+    final delay = values?['autoLockSeconds'];
     return AppPrivacySettings(
       lockEnabled: lockEnabled,
       hideScreen: hideScreen,
       deviceSecure: deviceSecure,
+      autoLockSeconds: delay is int && AppPrivacySettings.allowedLockDelays.contains(delay) ? delay : 0,
     );
   }
 
@@ -42,6 +47,9 @@ class AppPrivacyService {
   Future<bool> setLock(bool enabled) async =>
       await _channel.invokeMethod<bool>('setLock', {'enabled': enabled}) ??
       false;
+
+  Future<bool> setAutoLockSeconds(int seconds) async =>
+      await _channel.invokeMethod<bool>('setAutoLockSeconds', {'seconds': seconds}) ?? false;
 
   Future<void> setHideScreen(bool enabled) =>
       _channel.invokeMethod<void>('setHideScreen', {'enabled': enabled});

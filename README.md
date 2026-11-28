@@ -83,3 +83,30 @@ Los movimientos antiguos sin `userId` se conservan en Atlas, pero no se muestran
 ## Seguimiento de alcance
 
 Consulta [`TASKS.md`](./TASKS.md) para las pruebas ejecutadas, el trabajo pendiente y las validaciones que requieren Android físico.
+
+
+### Continuación local (parcial): cola de escritura de módulos financieros
+
+Esta actualización de código, basada en `dbde9cc`, añade una cola cifrada SQLite v12 para categorías, presupuestos, deudas, recurrentes y el módulo de ajustes. En Finanzas se muestran altas, ediciones y borrados pendientes. Los borradores aún no enviados pueden editarse o descartarse; una escritura cuyo resultado es incierto conserva su identificador y carga hasta recibir respuesta. Ante conflictos confirmados (409), el usuario compara las versiones y decide; no se resucitan registros borrados por el servidor.
+
+La API compatible anuncia `X-FinanControl-Finance-Protocol: 1` y utiliza rutas `/versioned`. Hasta que la nueva API esté desplegada, el cliente conserva la cola y evita escrituras sin control de versión. Las rutas anteriores siguen disponibles para los APK antiguos. Las altas de cuentas/tarjetas/metas y sus referencias dependientes todavía requieren trabajo; no es un offline completo.
+
+Validación de esta actualización: se ejecutaron las 3 pruebas independientes `node --test backend/test/finance-write-protocol.test.js` y comprobaciones de sintaxis JavaScript y SQL mediante SQLite de Python. Las pruebas integrales de MongoDB efímero y Flutter/SQLite añadidas deben ejecutarse en la máquina con dependencias y SDK instalados:
+
+```sh
+cd backend
+npm test
+cd ../mobile
+flutter analyze
+flutter test
+```
+
+No se ha generado un APK ni publicado o desplegado esta actualización. No instalar una versión de producción con estos cambios sin completar la validación. Mantener las credenciales y la firma Android existentes fuera de Git. Consultar `TASKS.md` para el alcance restante.
+
+## Segunda etapa — cuentas, tarjetas, metas y privacidad
+
+La primera etapa fue validada por el desarrollador en Windows: 35 pruebas backend, 52 Flutter y análisis limpio. Esta segunda etapa extiende la cola cifrada a cuentas, tarjetas y metadatos de metas. La vista de gestión distingue borradores de registros confirmados; los borradores no afectan los totales ni admiten operaciones dependientes hasta obtener el identificador remoto. Los registros financieros existentes se archivan en lugar de borrarse desde esta vista. Los aportes y retiros conservan su ledger; los hitos mantienen su flujo existente.
+
+Se añaden filtros, prioridad, estado, descripción, iconos, fecha inicial, tarjetas de cuentas y metas, plan de aportes y mejoras del inicio en ambos temas. El bloqueo de privacidad nativo permite elegir bloqueo inmediato o tras 30, 60 o 300 segundos en segundo plano, usando la credencial o biometría del dispositivo. No es un PIN independiente de FinanControl.
+
+Validación en esta etapa: cuatro pruebas independientes de metadatos de metas y sintaxis JavaScript. Ejecutar nuevamente todas las pruebas backend, Flutter y JVM en Windows antes de publicar. Pendientes: validación física de privacidad y bancos, pruebas visuales, fotos e hitos offline y operaciones dependientes de altas aún no sincronizadas. No se ha generado APK ni desplegado esta etapa.

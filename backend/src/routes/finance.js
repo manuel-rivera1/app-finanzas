@@ -1,4 +1,6 @@
 import { Router } from 'express';
+import { mutation, mutationFields, isReplay } from '../financeWriteProtocol.js';
+import { validGoalMetadata, validGoalOpening } from '../goalMetadata.js';
 import mongoose from 'mongoose';
 import FinanceItem from '../models/FinanceItem.js';
 
@@ -14,6 +16,16 @@ const types = new Set([
   'settings',
 ]);
 const integer = value => Number.isSafeInteger(value);
+function conflict(res, current, error = 'El registro cambió en otro dispositivo.') {
+  return res.status(409).json({ error, current: current ?? null });
+}
+// Clients must check this before attempting versioned writes against an old deployment.
+router.use((req, res, next) => {
+  res.set('X-FinanControl-Finance-Protocol', '1');
+  res.set('Cache-Control', 'no-store');
+  next();
+});
+
 const nonEmpty = (value, max = 120) =>
   typeof value === 'string' && value.trim().length > 0 && value.length <= max;
 const date = value =>
@@ -113,7 +125,8 @@ const validators = {
     data.savedAmount >= 0 &&
     (data.monthlyContribution === undefined ||
       (integer(data.monthlyContribution) && data.monthlyContribution >= 0)) &&
-    (data.targetDate === '' || date(data.targetDate)),
+    (data.targetDate === '' || date(data.targetDate)) &&
+    validGoalMetadata(data),
   debt: data =>
     nonEmpty(data.name, 120) &&
     integer(data.totalAmount) &&
@@ -150,8 +163,14 @@ router.get('/:type', async (req, res) => {
   return res.json(await FinanceItem.find(filter).sort({ updatedAt: -1 }));
 });
 
-router.post('/:type', async (req, res) => {
+router.post(['/:type', '/:type/versioned'], async (req, res) => {
   const { data, clientId } = req.body ?? {};
+  if (req.path.endsWith('/versioned') && req.params.type === 'goal' && !validGoalOpening(data)) {
+    return res.status(400).json({ error: 'Registra el ahorro mediante aportes' });
+  }
+  if (req.path.endsWith('/versioned') && !clientId) {
+    return res.status(400).json({ error: 'Se requiere clientId' });
+  }
   if (
     !data ||
     typeof data !== 'object' ||
@@ -189,8 +208,12 @@ router.post('/:type', async (req, res) => {
   }
 });
 
-router.put('/:type/:id', async (req, res) => {
+router.put(['/:type/:id', '/:type/:id/versioned'], async (req, res) => {
   const { data } = req.body ?? {};
+  const write = mutation(req.body, 'update');
+  if (write === false || (req.path.endsWith('/versioned') && !write)) {
+    return res.status(400).json({ error: 'Versión o mutación inválida' });
+  }
   if (
     !data ||
     typeof data !== 'object' ||
@@ -204,6 +227,7 @@ router.put('/:type/:id', async (req, res) => {
     userId: req.user.id,
     type: req.params.type,
     deletedAt: null,
+    ...(write ? { version: write.baseVersion, lastMutationId: { $ne: write.mutationId } } : {}),
     ...(req.params.type === 'goal' ? {
       $expr: {
         $lte: [
@@ -226,10 +250,11 @@ router.put('/:type/:id', async (req, res) => {
                 ],
               },
               version: { $add: ['$version', 1] },
+              ...mutationFields(write),
             },
           },
         ]
-      : { $set: { data }, $inc: { version: 1 } };
+      : { $set: { data, ...mutationFields(write) }, $inc: { version: 1 } };
   const item = await FinanceItem.findOneAndUpdate(
     filter,
     update,
@@ -238,6 +263,14 @@ router.put('/:type/:id', async (req, res) => {
       : { new: true, runValidators: true },
   );
   if (item) return res.json(item);
+  if (write) {
+    const current = await FinanceItem.findOne({
+      _id: req.params.id, userId: req.user.id, type: req.params.type,
+    });
+    if (!current) return res.sendStatus(404);
+    if (isReplay(current, write) && !current.deletedAt) return res.json(current);
+    return conflict(res, current);
+  }
   if (filter.$expr) {
     const { $expr, ...ownerFilter } = filter;
     if (await FinanceItem.exists(ownerFilter)) {
@@ -249,18 +282,31 @@ router.put('/:type/:id', async (req, res) => {
   return res.sendStatus(404);
 });
 
-router.delete('/:type/:id', async (req, res) => {
+router.delete(['/:type/:id', '/:type/:id/versioned'], async (req, res) => {
+  const write = mutation(req.body, 'delete');
+  if (write === false || (req.path.endsWith('/versioned') && !write)) {
+    return res.status(400).json({ error: 'Versión o mutación inválida' });
+  }
   const item = await FinanceItem.findOneAndUpdate(
     {
       _id: req.params.id,
       userId: req.user.id,
       type: req.params.type,
       deletedAt: null,
+      ...(write ? { version: write.baseVersion, lastMutationId: { $ne: write.mutationId } } : {}),
     },
-    { $set: { deletedAt: new Date() }, $inc: { version: 1 } },
+    { $set: { deletedAt: new Date(), ...mutationFields(write) }, $inc: { version: 1 } },
     { new: true },
   );
   if (item) return res.sendStatus(204);
+  if (write) {
+    const current = await FinanceItem.findOne({
+      _id: req.params.id, userId: req.user.id, type: req.params.type,
+    });
+    if (!current) return res.sendStatus(404);
+    if (isReplay(current, write) && current.deletedAt) return res.sendStatus(204);
+    return conflict(res, current);
+  }
   const existing = await FinanceItem.findOne({
     _id: req.params.id,
     userId: req.user.id,

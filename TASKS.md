@@ -230,3 +230,30 @@ Valores permitidos: **PENDIENTE**, **EN PROGRESO**, **IMPLEMENTADO**, **PROBADO*
 - [x] Compilar y verificar el APK ARM64 en `mobile/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk` (21.678.858 bytes).
 - [ ] Siguiente tarea: extender las escrituras offline al CRUD general de metas, cuentas, categorías, presupuestos, deudas y recurrentes. Validar captura, revocación, privacidad, selector CSV y reconexión en Android físico.
   - Punto de partida: la API de módulos ya devuelve versiones, admite `clientId` en altas y conserva borrados. Flutter aún escribe directamente por HTTP y mantiene la caché cifrada de lectura. Preservar el saldo del ledger, hitos, reservas y referencias de cuenta al introducir la cola.
+
+
+## Continuación local a partir de dbde9cc — primera etapa de escrituras offline (sin release)
+
+- [~] Categorías, presupuestos, deudas, recurrentes y ajustes: se añadió cola SQLite v12 cifrada por usuario, vista local optimista, edición/alta/borrado, reintentos con identidad estable y revisión de conflictos. La pantalla Finanzas muestra las operaciones pendientes, incluidas eliminaciones; permite descartar cambios no enviados o comparar y resolver conflictos confirmados. Los cambios ya intentados quedan bloqueados para edición hasta conocer el resultado, para evitar reenviar cargas diferentes con la misma identidad.
+- [~] API de módulos: rutas `/api/finance/:type/versioned` (POST) y `/api/finance/:type/:id/versioned` (PUT/DELETE), con control de versión, recibo de última mutación, borrados persistentes, aislamiento por usuario y protocolo `X-FinanControl-Finance-Protocol: 1`. Se mantienen las rutas originales para compatibilidad. La cola no envía escrituras si detecta una API antigua; deben pasar las pruebas y desplegarse backend y cliente compatibles. Los clientes antiguos siguen usando sus escrituras originales sin control de versión obligatorio.
+- [x] Comprobación local ejecutada en esta continuación: sintaxis JavaScript del backend y esquema/consulta de pendientes en SQLite mediante Python, y 3 pruebas independientes de validación/reintentos del protocolo (`node --test backend/test/finance-write-protocol.test.js`).
+- [~] Se añadieron pruebas de integración en MongoDB efímero y pruebas Flutter/SQLite de migración, cifrado, aislamiento, borrado local, reintento e incompatibilidad de servidor. **No ejecutadas en esta continuación**: el entorno no tiene Flutter/Dart y npm no pudo resolver registry.npmjs.org (EAI_AGAIN). Ejecutar `npm test`, `flutter analyze` y `flutter test` en la máquina de desarrollo antes de publicar. No se ha validado la compilación Flutter.
+- [ ] Siguiente tarea: tras verificar esta etapa, extender las altas/ediciones/borrados offline a cuentas, tarjetas y CRUD general de metas, con referencias estables, dependencia ordenada de movimientos/transferencias/ledger/reservas y conservación de saldos e hitos. Completar el resto de preferencias y estados de revisión remotos, así como reconciliación de metas y demás pendientes anteriores. No marcar offline completo.
+- [!] Sin pruebas físicas ni despliegue en Render realizados en esta continuación; no se ha escrito en Atlas de producción, generado APK, incrementado versión ni publicado código. El APK previo no incorpora esta cola.
+
+## Segunda etapa de escrituras offline y experiencia visual
+
+- [~] Cuentas, tarjetas y metadatos generales de metas: cola cifrada, alta/edición offline, descarte de borradores sin enviar, gestión de conflictos y archivado de registros confirmados. La vista financiera excluye borradores y las operaciones dependientes esperan la sincronización de su referencia. Pendiente ejecución integral y vinculación offline a nuevas referencias locales.
+- [~] Metas: metadatos validados, prioridad, estado, descripción, fecha inicial, iconos, búsqueda, filtros, tarjetas y plan de aportes. Se conserva el ledger, simulador, reservas e hitos existentes. Pendientes fotografías, mejoras restantes, escritura offline de hitos y validación de integridad entre módulos.
+- [~] Privacidad: bloqueo nativo configurable al volver del segundo plano, con PIN/patrón/contraseña o biometría del dispositivo. Pendiente prueba física; no se implementa PIN independiente.
+- [~] Diseño: renovación de inicio, tarjetas de cuentas y metas y detalle de meta; pendiente revisión visual de estas y demás pantallas en ambos temas.
+- [x] Primera etapa validada por el desarrollador: 35 pruebas backend, 52 Flutter, análisis limpio.
+- [x] Segunda etapa: cuatro pruebas independientes de metadatos ejecutadas y sintaxis JS comprobada.
+- [ ] Ejecutar suite backend, Flutter, JVM, análisis y compilación en Windows; validar captura bancaria y privacidad en dispositivo real. No se ha publicado, desplegado ni generado APK en esta etapa.
+
+### Calendario y sistema visual
+- [x] Calendario mensual de aportes y retiros activos, con selección de fecha y neto mensual.
+- [x] Encabezados visuales compartidos en acceso, registro y revisión bancaria; estilos globales de listas, chips y acción flotante.
+- [ ] Validar análisis y pruebas Flutter de esta actualización y revisar tamaños de pantalla físicos.
+- [ ] Fotografías personalizadas, hitos editables offline y calendario de aportes futuros persistente.
+- [ ] Revisión visual completa de cada pantalla y pruebas bancarias físicas.

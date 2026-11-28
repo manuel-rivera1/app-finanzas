@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
+
+import '../theme/section_banner.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../data/database.dart';
@@ -307,6 +309,8 @@ class _MovementScreenState extends State<MovementScreen> {
         body: Form(
             key: form,
             child: ListView(padding: const EdgeInsets.all(20), children: [
+              const SectionBanner(title: 'Cada peso cuenta', subtitle: 'Registra y clasifica tus ingresos y gastos.', icon: Icons.receipt_long_outlined),
+              const SizedBox(height: 18),
               SegmentedButton<bool>(segments: const [
                 ButtonSegment(value: false, label: Text('Gasto')),
                 ButtonSegment(value: true, label: Text('Ingreso'))

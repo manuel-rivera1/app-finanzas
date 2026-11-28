@@ -24,6 +24,7 @@ import 'bank_inbox_screen.dart';
 import 'csv_import_screen.dart';
 import 'finance_modules_screen.dart';
 import 'goal_detail_screen.dart';
+import 'goal_overview_card.dart';
 import 'movement_screen.dart';
 import 'transfer_screen.dart';
 
@@ -304,7 +305,7 @@ class _HomeScreenState extends State<HomeScreen> {
             label: 'Movimientos',
           ),
           NavigationDestination(
-            icon: Icon(Icons.add_circle, size: 34),
+            icon: CircleAvatar(radius: 24, backgroundColor: Color(0xFFFFD60A), child: Icon(Icons.add_rounded, size: 30, color: Color(0xFF101010))),
             label: 'Crear',
             tooltip: 'Crear movimiento, transferencia o aporte',
           ),
@@ -395,8 +396,10 @@ class _HomeScreenState extends State<HomeScreen> {
   ListTile _moreAction(IconData icon, String label, VoidCallback onTap) =>
       ListTile(leading: Icon(icon), title: Text(label), onTap: onTap);
 
-  Future<void> _openScreen(Widget screen) => Navigator.of(context)
-      .push<void>(MaterialPageRoute(builder: (_) => screen));
+  Future<void> _openScreen(Widget screen) async {
+    await Navigator.of(context).push<void>(MaterialPageRoute(builder: (_) => screen));
+    if (mounted) setState(() => _dashboardData = _loadDashboardData(context.read<FinanceProvider>()));
+  }
 
   Future<void> _importCsv(FinanceProvider provider, AuthProvider auth) async {
     final accountId = await auth.service.userId;
@@ -459,7 +462,10 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _quickContribution(FinanceProvider provider) async {
-    final availableGoals = provider.db.records('goal');
+    final availableGoals = provider.db.records('goal').then((records) => records.where((record) {
+      final status = goalDisplayStatus(record['data'] as Map, DateTime.now());
+      return status == 'active' || status == 'overdue';
+    }).toList());
     final goal = await showModalBottomSheet<Map<String, Object?>>(
       context: context,
       showDragHandle: true,
@@ -841,70 +847,47 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _periodSummary(int income, int expense) {
-    final scheme = Theme.of(context).colorScheme;
     final net = income - expense;
     final total = income + expense;
-    return Card(
-      color: scheme.primaryContainer,
-      child: Padding(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'Flujo neto del período',
-              style: Theme.of(context)
-                  .textTheme
-                  .titleSmall
-                  ?.copyWith(color: scheme.onPrimaryContainer),
-            ),
-            const SizedBox(height: 4),
-            Semantics(
-              label: 'Flujo neto ${hideBalances ? 'oculto' : 'del período'}',
-              child: Text(
-                _moneyLabel(net),
-                style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-                      color: scheme.onPrimaryContainer,
-                      fontWeight: FontWeight.w700,
-                    ),
-              ),
-            ),
-            const SizedBox(height: 18),
-            Row(
-              children: [
-                Expanded(
-                  child: _periodMetric(
-                    'Ingresos',
-                    income,
-                    const Color(0xFF25845B),
-                    Icons.south_west,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: _periodMetric(
-                    'Gastos',
-                    expense,
-                    scheme.error,
-                    Icons.north_east,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 16),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(20),
-              child: LinearProgressIndicator(
-                minHeight: 6,
-                value: total == 0 ? 0 : income / total,
-                backgroundColor:
-                    scheme.onPrimaryContainer.withValues(alpha: 0.14),
-                color: const Color(0xFF25845B),
-              ),
-            ),
-          ],
-        ),
+    final theme = Theme.of(context);
+    return Container(
+      padding: const EdgeInsets.all(22),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(28),
+        gradient: const LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight,
+          colors: [Color(0xFF2A281D), Color(0xFF101010)]),
       ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          const Expanded(child: Text('TU DINERO EN MOVIMIENTO', style: TextStyle(
+            color: Color(0xFFFFD60A), fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 1.6))),
+          Container(padding: const EdgeInsets.all(9), decoration: BoxDecoration(
+            color: const Color(0xFFFFD60A), borderRadius: BorderRadius.circular(14)),
+            child: const Icon(Icons.account_balance_wallet_outlined, color: Color(0xFF101010), size: 23)),
+        ]),
+        const SizedBox(height: 15),
+        const Text('Flujo neto del período', style: TextStyle(color: Color(0xFFD3D3D3))),
+        const SizedBox(height: 5),
+        Semantics(label: 'Flujo neto ${hideBalances ? 'oculto' : 'del período'}', child: Text(
+          _moneyLabel(net), style: theme.textTheme.headlineMedium?.copyWith(
+            color: const Color(0xFFFFD60A), fontWeight: FontWeight.w800),
+        )),
+        const SizedBox(height: 24),
+        const Divider(color: Color(0xFF4A483F), height: 1),
+        const SizedBox(height: 18),
+        Row(children: [
+          Expanded(child: _periodMetric('Ingresos', income, const Color(0xFF86E6B9), Icons.south_west)),
+          const SizedBox(width: 12),
+          Expanded(child: _periodMetric('Gastos', expense, const Color(0xFFFFB4B4), Icons.north_east)),
+        ]),
+        if (!hideBalances) ...[
+          const SizedBox(height: 16),
+          ClipRRect(borderRadius: BorderRadius.circular(12), child: LinearProgressIndicator(
+            minHeight: 7, value: total <= 0 ? 0.0 : (income / total).clamp(0.0, 1.0).toDouble(),
+            backgroundColor: const Color(0xFFFFB4B4), color: const Color(0xFF86E6B9),
+          )),
+        ],
+      ]),
     );
   }
 
@@ -922,7 +905,7 @@ class _HomeScreenState extends State<HomeScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(label, style: const TextStyle(fontSize: 12)),
+                Text(label, style: const TextStyle(fontSize: 12, color: Color(0xFFD3D3D3))),
                 Text(
                   _moneyLabel(amount),
                   style: TextStyle(color: color, fontWeight: FontWeight.w700),
@@ -1337,7 +1320,7 @@ class _HomeScreenState extends State<HomeScreen> {
             final data = Map<String, Object?>.from(record['data'] as Map);
             final target = (data['targetAmount'] as num?)?.toInt() ?? 0;
             final saved = (data['savedAmount'] as num?)?.toInt() ?? 0;
-            return target > 0 && saved < target;
+            return target > 0 && saved < target && goalDisplayStatus(data, DateTime.now()) != 'archived' && goalDisplayStatus(data, DateTime.now()) != 'paused';
           }).toList();
           if (goals.isEmpty) return const SizedBox.shrink();
           return Card(
