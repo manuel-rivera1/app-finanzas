@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../models/movement.dart';
 import '../providers/finance_provider.dart';
+import '../utils/local_categorizer.dart';
 
 class MovementScreen extends StatefulWidget {
   final Movement? movement;
@@ -34,7 +35,11 @@ class _MovementScreenState extends State<MovementScreen> {
   List<Map<String, Object?>> cards = [];
   String? optionsError;
   bool saving = false;
+  ClassificationRuleMode? classificationRuleMode;
+  bool categoryChangedManually = false;
   late final categoryInput = TextEditingController(text: category);
+  List<ClassificationRule> classificationRules = [];
+  ClassificationSuggestion? classificationSuggestion;
   final categories = [
     'Nómina',
     'Pensión',
@@ -45,6 +50,8 @@ class _MovementScreenState extends State<MovementScreen> {
     'Educación',
     'Entretenimiento',
     'Hogar',
+    'Servicios',
+    'Compras',
     'Tecnología',
     'Otros'
   ];
@@ -54,6 +61,8 @@ class _MovementScreenState extends State<MovementScreen> {
     super.initState();
     accountId = widget.movement?.accountId;
     cardId = widget.movement?.cardId;
+    title.addListener(_refreshClassification);
+    description.addListener(_refreshClassification);
     unawaited(_loadOptions());
   }
 
@@ -65,8 +74,10 @@ class _MovementScreenState extends State<MovementScreen> {
         database.records('card'),
         database.records('category'),
       ]);
+      final rules = await database.classificationRules();
       if (!mounted) return;
       setState(() {
+        classificationRules = rules;
         accounts = results[0]
             .where((record) => _isAvailableFinancialRecord(record, accountId))
             .toList();
@@ -79,6 +90,7 @@ class _MovementScreenState extends State<MovementScreen> {
               .where((name) => !categories.contains(name)),
         );
       });
+      _refreshClassification();
     } catch (error) {
       if (mounted) {
         setState(() => optionsError = 'Opciones no sincronizadas: $error');
@@ -111,6 +123,8 @@ class _MovementScreenState extends State<MovementScreen> {
 
   @override
   void dispose() {
+    title.removeListener(_refreshClassification);
+    description.removeListener(_refreshClassification);
     title.dispose();
     description.dispose();
     amount.dispose();
@@ -118,11 +132,54 @@ class _MovementScreenState extends State<MovementScreen> {
     super.dispose();
   }
 
+  void _refreshClassification() {
+    final suggestion = LocalCategorizer.suggest(
+      merchant: title.text,
+      description: description.text,
+      rules: classificationRules,
+    );
+    if (!mounted) return;
+    setState(() {
+      classificationSuggestion = suggestion;
+      if (!categoryChangedManually &&
+          suggestion?.source == ClassificationSource.rememberedRule) {
+        categoryInput.text = suggestion!.category;
+      }
+    });
+  }
+
+  Future<void> _forgetClassification() async {
+    try {
+      final merchant = title.text.trim();
+      await context
+          .read<FinanceProvider>()
+          .db
+          .removeClassificationRule(merchant);
+      if (!mounted) return;
+      setState(() {
+        classificationRules.removeWhere(
+          (rule) =>
+              LocalCategorizer.normalize(rule.merchant) ==
+              LocalCategorizer.normalize(merchant),
+        );
+        classificationRuleMode = null;
+      });
+      _refreshClassification();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('No se pudo olvidar la regla: $error'),
+        ));
+      }
+    }
+  }
+
   Future<void> save() async {
     if (!form.currentState!.validate()) return;
     setState(() => saving = true);
     try {
-      await context.read<FinanceProvider>().save(Movement(
+      final provider = context.read<FinanceProvider>();
+      await provider.save(Movement(
           id: widget.movement?.id,
           title: title.text.trim(),
           category: categoryInput.text.trim(),
@@ -132,6 +189,23 @@ class _MovementScreenState extends State<MovementScreen> {
           date: date,
           accountId: accountId,
           cardId: cardId));
+      if (classificationRuleMode != null) {
+        try {
+          await provider.db.saveClassificationRule(ClassificationRule(
+            merchant: title.text.trim(),
+            category: categoryInput.text.trim(),
+            mode: classificationRuleMode!,
+          ));
+        } catch (error) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text(
+                'Movimiento guardado, pero no se pudo guardar la regla: $error',
+              ),
+            ));
+          }
+        }
+      }
       if (mounted) Navigator.pop(context);
     } catch (e) {
       if (mounted)
@@ -224,9 +298,64 @@ class _MovementScreenState extends State<MovementScreen> {
                 controller: categoryInput,
                 maxLength: 80,
                 decoration: const InputDecoration(labelText: 'Categoría'),
+                onChanged: (_) => categoryChangedManually = true,
                 validator: (v) => v == null || v.trim().isEmpty
                     ? 'Ingresa una categoría'
                     : null),
+            if (classificationSuggestion != null)
+              Card(
+                child: ListTile(
+                  title: Text(
+                    classificationSuggestion!.source ==
+                            ClassificationSource.rememberedRule
+                        ? 'Regla recordada: ${classificationSuggestion!.category}'
+                        : 'Sugerencia local: ${classificationSuggestion!.category}',
+                  ),
+                  subtitle: Text(
+                    classificationSuggestion!.requiresConfirmation
+                        ? 'Confirma o cambia la categoría antes de guardar.'
+                        : 'Aplicada por una regla que guardaste.',
+                  ),
+                  trailing: classificationSuggestion!.source ==
+                          ClassificationSource.rememberedRule
+                      ? TextButton(
+                          onPressed: _forgetClassification,
+                          child: const Text('Olvidar'),
+                        )
+                      : TextButton(
+                          onPressed: () {
+                            setState(() {
+                              categoryChangedManually = true;
+                              categoryInput.text =
+                                  classificationSuggestion!.category;
+                            });
+                          },
+                          child: const Text('Usar'),
+                        ),
+                ),
+              ),
+            DropdownButtonFormField<ClassificationRuleMode?>(
+              initialValue: classificationRuleMode,
+              decoration: const InputDecoration(
+                labelText: 'Cómo clasificar este nombre',
+              ),
+              items: const [
+                DropdownMenuItem<ClassificationRuleMode?>(
+                  value: null,
+                  child: Text('Solo esta vez'),
+                ),
+                DropdownMenuItem<ClassificationRuleMode?>(
+                  value: ClassificationRuleMode.remember,
+                  child: Text('Recordar esta clasificación'),
+                ),
+                DropdownMenuItem<ClassificationRuleMode?>(
+                  value: ClassificationRuleMode.alwaysAsk,
+                  child: Text('Preguntarme siempre'),
+                ),
+              ],
+              onChanged: (value) =>
+                  setState(() => classificationRuleMode = value),
+            ),
             TextFormField(
                 controller: description,
                 maxLength: 500,
@@ -238,8 +367,10 @@ class _MovementScreenState extends State<MovementScreen> {
                 children: categories
                     .map((c) => ActionChip(
                         label: Text(c),
-                        onPressed: () =>
-                            setState(() => categoryInput.text = c)))
+                        onPressed: () => setState(() {
+                              categoryChangedManually = true;
+                              categoryInput.text = c;
+                            })))
                     .toList()),
             ListTile(
                 title: Text('${date.day}/${date.month}/${date.year}'),

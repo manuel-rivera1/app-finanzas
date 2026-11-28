@@ -5,6 +5,8 @@ import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:financontrol/data/auth_service.dart';
 import 'package:financontrol/data/database.dart';
+import 'package:financontrol/models/transfer.dart';
+import 'package:financontrol/utils/local_categorizer.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart' as ffi;
 
@@ -33,13 +35,20 @@ Future<Map<String, Object?>> _decryptForSeed(String encoded) async {
   return Map<String, Object?>.from(jsonDecode(utf8.decode(plaintext)) as Map);
 }
 
-FinanceDatabase _database(String path) => FinanceDatabase(
+FinanceDatabase _database(
+  String path, {
+  Uri? apiBaseUri,
+  Future<bool> Function()? onlineProvider,
+}) =>
+    FinanceDatabase(
       AuthService(),
       onSessionExpired: () async {},
       databasePath: path,
       accountIdProvider: () async => _accountId,
       encryptionKeyProvider: () async => _testKey,
-      onlineProvider: () async => false,
+      onlineProvider: onlineProvider ?? (() async => false),
+      accessTokenProvider: () async => 'test-token',
+      apiBaseUri: apiBaseUri,
     );
 
 void main() {
@@ -99,9 +108,69 @@ void main() {
       final names = tables.map((row) => row['name']).toSet();
       expect(
           names,
-          containsAll(
-              ['transfer_conflicts', 'goal_entries', 'goal_reservations']));
+          containsAll([
+            'transfer_conflicts',
+            'goal_entries',
+            'goal_reservations',
+            'classification_rules'
+          ]));
       await migrated.close();
+    } finally {
+      await database.close();
+      await directory.delete(recursive: true);
+    }
+  });
+
+  test('stores remembered merchant rules encrypted and isolates user rows',
+      () async {
+    final directory = await Directory.systemTemp.createTemp('financontrol-db-');
+    final path = '${directory.path}\\classification.db';
+    var database = _database(path);
+    try {
+      await database.all();
+      await database.saveClassificationRule(const ClassificationRule(
+        merchant: 'Éxito',
+        category: 'Alimentación',
+        mode: ClassificationRuleMode.remember,
+      ));
+      await database.saveClassificationRule(const ClassificationRule(
+        merchant: 'EXITO',
+        category: 'Hogar personalizado',
+        mode: ClassificationRuleMode.alwaysAsk,
+      ));
+
+      final seed = await databaseFactory.openDatabase(
+        path,
+        options: OpenDatabaseOptions(singleInstance: false),
+      );
+      await seed.insert('classification_rules', {
+        'account_id': 'another-test-user',
+        'local_id': 'other-rule',
+        'encrypted_payload': await _encryptForSeed({
+          'merchant': 'Nequi contacto',
+          'category': 'Transferencias personales',
+          'mode': 'alwaysAsk',
+        }),
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      });
+      final rawRule = (await seed.query(
+        'classification_rules',
+        where: 'account_id = ?',
+        whereArgs: [_accountId],
+      ))
+          .single;
+      expect(rawRule['encrypted_payload'], isNot(contains('EXITO')));
+      expect(rawRule['encrypted_payload'], isNot(contains('Hogar')));
+      await seed.close();
+
+      await database.close();
+      database = _database(path);
+      final rules = await database.classificationRules();
+      expect(rules, hasLength(1));
+      expect(rules.single.category, 'Hogar personalizado');
+      expect(rules.single.mode, ClassificationRuleMode.alwaysAsk);
+      await database.removeClassificationRule('éxito');
+      expect(await database.classificationRules(), isEmpty);
     } finally {
       await database.close();
       await directory.delete(recursive: true);
@@ -312,6 +381,339 @@ void main() {
       expect(reservations.single.pendingRemoval, isTrue);
     } finally {
       await database.close();
+      await directory.delete(recursive: true);
+    }
+  });
+
+  test('retries authenticated goal sync failures without creating duplicates',
+      () async {
+    final directory = await Directory.systemTemp.createTemp('financontrol-db-');
+    final path = '${directory.path}\\sync.db';
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final remoteEntries = <Map<String, Object?>>[];
+    var postCount = 0;
+    server.listen((request) async {
+      final response = request.response;
+      Future<void> reply(int status, [Object? body]) async {
+        response.statusCode = status;
+        if (body != null) {
+          response.headers.contentType = ContentType.json;
+          response.write(jsonEncode(body));
+        }
+        await response.close();
+      }
+
+      if (request.headers.value(HttpHeaders.authorizationHeader) !=
+          'Bearer test-token') {
+        await reply(HttpStatus.unauthorized, {'error': 'Unauthorized'});
+        return;
+      }
+      final bodyText = await utf8.decoder.bind(request).join();
+      final body = bodyText.isEmpty
+          ? <String, Object?>{}
+          : Map<String, Object?>.from(jsonDecode(bodyText) as Map);
+      final requestPath = request.uri.path;
+      if (request.method == 'GET' &&
+          (requestPath == '/api/movements' ||
+              requestPath == '/api/transfers')) {
+        await reply(HttpStatus.ok, []);
+      } else if (request.method == 'GET' &&
+          requestPath == '/api/finance/goal') {
+        await reply(HttpStatus.ok, [
+          {
+            '_id': 'goal-sync',
+            'data': {
+              'name': 'Meta sincronizada',
+              'targetAmount': 50000,
+              'savedAmount': 5000
+            },
+          },
+        ]);
+      } else if (request.method == 'GET' &&
+          requestPath == '/api/goals/goal-sync/entries') {
+        await reply(HttpStatus.ok, remoteEntries);
+      } else if (request.method == 'GET' &&
+          requestPath == '/api/goals/goal-sync/reservations') {
+        await reply(HttpStatus.ok, []);
+      } else if (request.method == 'POST' &&
+          requestPath == '/api/goals/goal-sync/entries') {
+        postCount++;
+        if (postCount == 1) {
+          await reply(HttpStatus.serviceUnavailable, {'error': 'retry'});
+          return;
+        }
+        final entry = <String, Object?>{
+          '_id': 'remote-entry-sync',
+          'goalId': 'goal-sync',
+          ...body,
+          'version': 1,
+        };
+        remoteEntries.add(entry);
+        await reply(HttpStatus.created, {
+          'entry': entry,
+          'savedAmount': 5000,
+        });
+      } else {
+        await reply(HttpStatus.notFound, {'error': 'not found'});
+      }
+    });
+
+    var database = _database(
+      path,
+      apiBaseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+      onlineProvider: () async => true,
+    );
+    try {
+      await database.all();
+      final seed = await databaseFactory.openDatabase(
+        path,
+        options: OpenDatabaseOptions(singleInstance: false),
+      );
+      await seed.insert('finance_records_cache', {
+        'account_id': _accountId,
+        'type': 'goal',
+        'encrypted_payload': await _encryptForSeed({
+          'records': [
+            {
+              '_id': 'goal-sync',
+              'data': {
+                'name': 'Meta sincronizada',
+                'targetAmount': 50000,
+                'savedAmount': 0
+              },
+            },
+          ],
+        }),
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      });
+      await seed.close();
+
+      final queued = await database.saveGoalEntry(
+        goalId: 'goal-sync',
+        operation: 'contribution',
+        kind: 'manual',
+        amount: 5000,
+        date: DateTime(2026, 11, 28),
+        note: 'Prueba local',
+      );
+      expect(queued.pending, isTrue);
+      await database.synchronize();
+      expect(database.syncError, isNotNull);
+      expect(postCount, 1);
+      await database.close();
+      database = _database(
+        path,
+        apiBaseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+        onlineProvider: () async => true,
+      );
+      final retryDb = await databaseFactory.openDatabase(
+        path,
+        options: OpenDatabaseOptions(singleInstance: false),
+      );
+      await retryDb.update(
+        'goal_entries',
+        {'retry_at': 0},
+        where: 'account_id = ? AND local_id = ?',
+        whereArgs: [_accountId, queued.id],
+      );
+      await retryDb.close();
+      await database.synchronize();
+      expect(database.syncError, isNull);
+      expect(postCount, 2);
+      final synced = await database.goalEntries('goal-sync');
+      expect(synced.single.clientId, queued.clientId);
+      expect(synced.single.pending, isFalse);
+      await database.synchronize();
+      expect(postCount, 2);
+      expect(remoteEntries, hasLength(1));
+    } finally {
+      await database.close();
+      await server.close(force: true);
+      await directory.delete(recursive: true);
+    }
+  });
+
+  test('persists transfer conflicts across restart and resolves either version',
+      () async {
+    final directory = await Directory.systemTemp.createTemp('financontrol-db-');
+    final path = '${directory.path}\\transfer-conflict.db';
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final serverVersions = {
+      'remote-alpha': {
+        '_id': 'remote-alpha',
+        'sourceAccountId': 'account-a',
+        'destinationAccountId': 'account-b',
+        'amount': 1500,
+        'fee': 25,
+        'description': 'Versión servidor A',
+        'date': '2026-11-28',
+        'version': 2,
+      },
+      'remote-beta': {
+        '_id': 'remote-beta',
+        'sourceAccountId': 'account-a',
+        'destinationAccountId': 'account-c',
+        'amount': 2500,
+        'fee': 0,
+        'description': 'Versión servidor B',
+        'date': '2026-11-28',
+        'version': 2,
+      },
+    };
+    server.listen((request) async {
+      final response = request.response;
+      Future<void> reply(int status, [Object? body]) async {
+        response.statusCode = status;
+        if (body != null) {
+          response.headers.contentType = ContentType.json;
+          response.write(jsonEncode(body));
+        }
+        await response.close();
+      }
+
+      if (request.headers.value(HttpHeaders.authorizationHeader) !=
+          'Bearer test-token') {
+        await reply(HttpStatus.unauthorized, {'error': 'Unauthorized'});
+        return;
+      }
+      if (request.method == 'PUT' &&
+          request.uri.path.startsWith('/api/transfers/')) {
+        await utf8.decoder.bind(request).join();
+        final transferId = request.uri.path.split('/').last;
+        await reply(HttpStatus.conflict, {
+          'error': 'Versión desactualizada',
+          'current': serverVersions[transferId],
+        });
+      } else if (request.method == 'GET' &&
+          (request.uri.path == '/api/movements' ||
+              request.uri.path == '/api/transfers' ||
+              request.uri.path == '/api/finance/goal')) {
+        await reply(HttpStatus.ok, []);
+      } else {
+        await reply(HttpStatus.notFound, {'error': 'not found'});
+      }
+    });
+
+    var database = _database(
+      path,
+      apiBaseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+      onlineProvider: () async => true,
+    );
+    try {
+      await database.all();
+      final seed = await databaseFactory.openDatabase(
+        path,
+        options: OpenDatabaseOptions(singleInstance: false),
+      );
+      final initialTransfers = [
+        Transfer(
+          id: 'local-alpha',
+          version: 1,
+          sourceAccountId: 'account-a',
+          destinationAccountId: 'account-b',
+          amount: 1000,
+          date: DateTime(2026, 11, 28),
+        ),
+        Transfer(
+          id: 'local-beta',
+          version: 1,
+          sourceAccountId: 'account-a',
+          destinationAccountId: 'account-c',
+          amount: 2000,
+          date: DateTime(2026, 11, 28),
+        ),
+      ];
+      for (var index = 0; index < initialTransfers.length; index++) {
+        final transfer = initialTransfers[index];
+        final remoteId = index == 0 ? 'remote-alpha' : 'remote-beta';
+        await seed.insert('transfers', {
+          'local_id': transfer.id,
+          'account_id': _accountId,
+          'remote_id': remoteId,
+          'server_version': 1,
+          'encrypted_payload': await _encryptForSeed(transfer.toMap()),
+          'deleted': 0,
+          'pending_action': null,
+          'attempts': 0,
+          'retry_at': 0,
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        });
+      }
+      await seed.close();
+      for (final transfer in [
+        Transfer(
+          id: 'local-alpha',
+          version: 1,
+          sourceAccountId: 'account-a',
+          destinationAccountId: 'account-b',
+          amount: 2000,
+          fee: 100,
+          description: 'Versión local A',
+          date: DateTime(2026, 11, 28),
+        ),
+        Transfer(
+          id: 'local-beta',
+          version: 1,
+          sourceAccountId: 'account-a',
+          destinationAccountId: 'account-c',
+          amount: 3000,
+          description: 'Versión local B',
+          date: DateTime(2026, 11, 28),
+        ),
+      ]) {
+        await database.saveTransfer(transfer);
+      }
+
+      await database.synchronize();
+      expect(database.syncError, contains('conflicto'));
+      expect(await database.transferConflicts(), hasLength(2));
+      await database.close();
+      database = _database(
+        path,
+        apiBaseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+        onlineProvider: () async => true,
+      );
+      final conflicts = await database.transferConflicts();
+      expect(
+        conflicts.map((conflict) => conflict.localId).toSet(),
+        {'local-alpha', 'local-beta'},
+      );
+
+      await database.resolveTransferConflict('local-alpha', keepLocal: true);
+      await database.resolveTransferConflict('local-beta', keepLocal: false);
+      final transferDb = await databaseFactory.openDatabase(
+        path,
+        options: OpenDatabaseOptions(singleInstance: false),
+      );
+      final alpha = (await transferDb.query(
+        'transfers',
+        where: 'account_id = ? AND local_id = ?',
+        whereArgs: [_accountId, 'local-alpha'],
+      ))
+          .single;
+      final beta = (await transferDb.query(
+        'transfers',
+        where: 'account_id = ? AND local_id = ?',
+        whereArgs: [_accountId, 'local-beta'],
+      ))
+          .single;
+      expect(alpha['pending_action'], 'upsert');
+      expect(alpha['server_version'], 2);
+      expect(
+        (await _decryptForSeed(alpha['encrypted_payload'] as String))['amount'],
+        2000,
+      );
+      expect(beta['pending_action'], isNull);
+      expect(beta['server_version'], 2);
+      expect(
+        (await _decryptForSeed(beta['encrypted_payload'] as String))['amount'],
+        2500,
+      );
+      expect(await database.transferConflicts(), isEmpty);
+      await transferDb.close();
+    } finally {
+      await database.close();
+      await server.close(force: true);
       await directory.delete(recursive: true);
     }
   });

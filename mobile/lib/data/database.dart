@@ -19,6 +19,7 @@ import 'api_config.dart';
 import 'auth_service.dart';
 import '../utils/goal_ledger.dart';
 import '../utils/goal_reservation_rules.dart';
+import '../utils/local_categorizer.dart';
 import '../utils/transfer_balance.dart';
 
 class FinanceDatabase {
@@ -32,6 +33,8 @@ class FinanceDatabase {
   final Future<List<int>> Function()? _encryptionKeyProvider;
   final Future<String?> Function()? _accountIdProvider;
   final Future<bool> Function()? _onlineProvider;
+  final Future<String?> Function()? _accessTokenProvider;
+  final Uri? _apiBaseUri;
   late final Future<Database> _database = _openDatabase();
   Future<void>? _syncInFlight;
   DateTime? nextRetryAt;
@@ -46,19 +49,23 @@ class FinanceDatabase {
     Future<List<int>> Function()? encryptionKeyProvider,
     Future<String?> Function()? accountIdProvider,
     Future<bool> Function()? onlineProvider,
+    Future<String?> Function()? accessTokenProvider,
+    Uri? apiBaseUri,
   })  : _onSessionExpired = onSessionExpired,
         _secureStorage = secureStorage ?? const FlutterSecureStorage(),
         _databasePath = databasePath,
         _encryptionKeyProvider = encryptionKeyProvider,
         _accountIdProvider = accountIdProvider,
-        _onlineProvider = onlineProvider;
+        _onlineProvider = onlineProvider,
+        _accessTokenProvider = accessTokenProvider,
+        _apiBaseUri = apiBaseUri;
 
   Future<Database> _openDatabase() async {
     final path =
         _databasePath ?? p.join(await getDatabasesPath(), 'financontrol.db');
     return openDatabase(
       path,
-      version: 7,
+      version: 8,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE movements (
@@ -144,6 +151,15 @@ class FinanceDatabase {
             PRIMARY KEY (account_id, goal_id, account_ref)
           )
         ''');
+        await db.execute('''
+          CREATE TABLE classification_rules (
+            account_id TEXT NOT NULL,
+            local_id TEXT NOT NULL,
+            encrypted_payload TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (account_id, local_id)
+          )
+        ''');
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -226,6 +242,17 @@ class FinanceDatabase {
               PRIMARY KEY (account_id, goal_id, account_ref)
             )
           ''');
+        }
+        if (oldVersion < 8) {
+          await db.execute('''
+              CREATE TABLE classification_rules (
+                account_id TEXT NOT NULL,
+                local_id TEXT NOT NULL,
+                encrypted_payload TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (account_id, local_id)
+              )
+            ''');
         }
       },
     );
@@ -1335,6 +1362,97 @@ class FinanceDatabase {
     return GoalEntry.fromMap(payload);
   }
 
+  Future<List<ClassificationRule>> classificationRules() async {
+    final accountId = await _requiredAccountId();
+    final rows = await (await _database).query(
+      'classification_rules',
+      where: 'account_id = ?',
+      whereArgs: [accountId],
+      orderBy: 'updated_at DESC',
+    );
+    final rules = <ClassificationRule>[];
+    for (final row in rows) {
+      rules.add(ClassificationRule.fromMap(
+        await _decrypt(row['encrypted_payload'] as String),
+      ));
+    }
+    return rules;
+  }
+
+  Future<void> saveClassificationRule(ClassificationRule rule) async {
+    final merchant = rule.merchant.trim();
+    final category = rule.category.trim();
+    if (merchant.isEmpty ||
+        merchant.length > 120 ||
+        category.isEmpty ||
+        category.length > 80) {
+      throw ArgumentError('El comercio o la categoría no son válidos.');
+    }
+    final accountId = await _requiredAccountId();
+    final database = await _database;
+    final rows = await database.query(
+      'classification_rules',
+      columns: ['local_id', 'encrypted_payload'],
+      where: 'account_id = ?',
+      whereArgs: [accountId],
+    );
+    final matchingIds = <String>[];
+    for (final row in rows) {
+      final saved = ClassificationRule.fromMap(
+        await _decrypt(row['encrypted_payload'] as String),
+      );
+      if (LocalCategorizer.normalize(saved.merchant) ==
+          LocalCategorizer.normalize(merchant)) {
+        matchingIds.add(row['local_id'] as String);
+      }
+    }
+    final localId = _newId();
+    await database.transaction((txn) async {
+      for (final matchingId in matchingIds) {
+        await txn.delete(
+          'classification_rules',
+          where: 'account_id = ? AND local_id = ?',
+          whereArgs: [accountId, matchingId],
+        );
+      }
+      await txn.insert('classification_rules', {
+        'account_id': accountId,
+        'local_id': localId,
+        'encrypted_payload': await _encrypt({
+          'merchant': merchant,
+          'category': category,
+          'mode': rule.mode.name,
+        }),
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      });
+    });
+  }
+
+  Future<void> removeClassificationRule(String merchant) async {
+    final normalizedMerchant = LocalCategorizer.normalize(merchant);
+    if (normalizedMerchant.isEmpty) return;
+    final accountId = await _requiredAccountId();
+    final database = await _database;
+    final rows = await database.query(
+      'classification_rules',
+      columns: ['local_id', 'encrypted_payload'],
+      where: 'account_id = ?',
+      whereArgs: [accountId],
+    );
+    for (final row in rows) {
+      final saved = ClassificationRule.fromMap(
+        await _decrypt(row['encrypted_payload'] as String),
+      );
+      if (LocalCategorizer.normalize(saved.merchant) == normalizedMerchant) {
+        await database.delete(
+          'classification_rules',
+          where: 'account_id = ? AND local_id = ?',
+          whereArgs: [accountId, row['local_id']],
+        );
+      }
+    }
+  }
+
   Future<List<Map<String, Object?>>> records(String type) async {
     try {
       if (!await _isOnline()) {
@@ -1608,54 +1726,6 @@ class FinanceDatabase {
           );
         }
 
-        if (response.statusCode == 409 &&
-            action == 'upsert' &&
-            remoteId != null) {
-          final responseBody = Map<String, Object?>.from(
-            jsonDecode(response.body) as Map,
-          );
-          final current = responseBody['current'];
-          if (current is! Map) _check(response);
-          final remotePayload = Map<String, Object?>.from(current as Map);
-          final localPayload = Map<String, Object?>.from(payload)
-            ..['id'] = localId;
-          final now = DateTime.now().toUtc().toIso8601String();
-          var recordedConflict = false;
-          await database.transaction((txn) async {
-            final changed = await txn.update(
-              'transfers',
-              {
-                'pending_action': 'conflict',
-                'attempts': 0,
-                'retry_at': 0,
-                'updated_at': now,
-              },
-              where: 'account_id = ? AND local_id = ? AND updated_at = ?',
-              whereArgs: [accountId, localId, row['updated_at']],
-            );
-            if (changed != 1) return;
-            await txn.insert(
-              'transfer_conflicts',
-              {
-                'account_id': accountId,
-                'local_id': localId,
-                'encrypted_payload': await _encrypt({
-                  'local': localPayload,
-                  'remote': remotePayload,
-                }),
-                'created_at': now,
-              },
-              conflictAlgorithm: ConflictAlgorithm.replace,
-            );
-            recordedConflict = true;
-          });
-          if (recordedConflict) {
-            syncError =
-                'Una transferencia cambió en otro dispositivo. Ambas versiones se guardaron cifradas para que elijas cuál conservar.';
-          }
-          continue;
-        }
-
         final remote = _check(response) as Map;
         if (remote['_conflictResolved'] != null) {
           syncError =
@@ -1860,6 +1930,54 @@ class FinanceDatabase {
                 )
                 .timeout(ApiConfig.requestTimeout),
           );
+        }
+
+        if (response.statusCode == 409 &&
+            action == 'upsert' &&
+            remoteId != null) {
+          final responseBody = Map<String, Object?>.from(
+            jsonDecode(response.body) as Map,
+          );
+          final current = responseBody['current'];
+          if (current is! Map) _check(response);
+          final remotePayload = Map<String, Object?>.from(current as Map);
+          final localPayload = Map<String, Object?>.from(payload)
+            ..['id'] = localId;
+          final now = DateTime.now().toUtc().toIso8601String();
+          var recordedConflict = false;
+          await database.transaction((txn) async {
+            final changed = await txn.update(
+              'transfers',
+              {
+                'pending_action': 'conflict',
+                'attempts': 0,
+                'retry_at': 0,
+                'updated_at': now,
+              },
+              where: 'account_id = ? AND local_id = ? AND updated_at = ?',
+              whereArgs: [accountId, localId, row['updated_at']],
+            );
+            if (changed != 1) return;
+            await txn.insert(
+              'transfer_conflicts',
+              {
+                'account_id': accountId,
+                'local_id': localId,
+                'encrypted_payload': await _encrypt({
+                  'local': localPayload,
+                  'remote': remotePayload,
+                }),
+                'created_at': now,
+              },
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+            recordedConflict = true;
+          });
+          if (recordedConflict) {
+            syncError =
+                'Una transferencia cambió en otro dispositivo. Ambas versiones se guardaron cifradas para que elijas cuál conservar.';
+          }
+          continue;
         }
 
         final remote = _check(response) as Map;
@@ -2231,7 +2349,7 @@ class FinanceDatabase {
   Future<http.Response> _request(
     Future<http.Response> Function(String token) request,
   ) async {
-    var token = await _auth.accessToken;
+    var token = await (_accessTokenProvider?.call() ?? _auth.accessToken);
     token ??= await _refreshSession();
     var response = await request(token);
     if (response.statusCode == 401) {
@@ -2262,31 +2380,36 @@ class FinanceDatabase {
   }
 
   Uri _movementUri(String id, {bool sync = false}) {
-    final uri = ApiConfig.endpoint('/api/movements${id.isEmpty ? '' : '/$id'}');
+    final uri = _endpoint('/api/movements${id.isEmpty ? '' : '/$id'}');
     return sync ? uri.replace(queryParameters: {'sync': 'true'}) : uri;
   }
 
   Uri _transferUri(String id, {bool sync = false}) {
-    final uri = ApiConfig.endpoint('/api/transfers${id.isEmpty ? '' : '/$id'}');
+    final uri = _endpoint('/api/transfers${id.isEmpty ? '' : '/$id'}');
     return sync ? uri.replace(queryParameters: {'sync': 'true'}) : uri;
   }
 
-  Uri _goalEntriesUri(String goalId) =>
-      ApiConfig.endpoint('/api/goals/$goalId/entries');
+  Uri _goalEntriesUri(String goalId) => _endpoint('/api/goals/$goalId/entries');
 
   Uri _goalEntryUri(String goalId, String entryId, {bool reverse = false}) =>
-      ApiConfig.endpoint(
+      _endpoint(
         '/api/goals/$goalId/entries/$entryId${reverse ? '/reverse' : ''}',
       );
 
   Uri _goalReservationsUri(String goalId) =>
-      ApiConfig.endpoint('/api/goals/$goalId/reservations');
+      _endpoint('/api/goals/$goalId/reservations');
 
   Uri _goalReservationUri(String goalId, String accountId) =>
-      ApiConfig.endpoint('/api/goals/$goalId/reservations/$accountId');
+      _endpoint('/api/goals/$goalId/reservations/$accountId');
 
   Uri _financeUri(String type, [String id = '']) =>
-      ApiConfig.endpoint('/api/finance/$type${id.isEmpty ? '' : '/$id'}');
+      _endpoint('/api/finance/$type${id.isEmpty ? '' : '/$id'}');
+
+  Uri _endpoint(String path) {
+    final base = _apiBaseUri;
+    if (base == null) return ApiConfig.endpoint(path);
+    return base.replace(path: '${base.path}$path');
+  }
 
   Map<String, String> _headers(String token) => {
         'Content-Type': 'application/json',
