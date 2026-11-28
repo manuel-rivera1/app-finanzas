@@ -4,8 +4,10 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
 
 import '../data/database.dart';
+import '../models/goal_entry.dart';
 import '../models/movement.dart';
 import '../models/transfer.dart';
+import '../models/transfer_conflict.dart';
 
 class FinanceProvider extends ChangeNotifier {
   final FinanceDatabase db;
@@ -27,6 +29,7 @@ class FinanceProvider extends ChangeNotifier {
 
   List<Movement> movements = [];
   List<Transfer> transfers = [];
+  List<TransferConflict> transferConflicts = [];
   bool loading = true;
   bool syncing = false;
   String? error;
@@ -52,6 +55,7 @@ class FinanceProvider extends ChangeNotifier {
     try {
       movements = await db.all();
       transfers = await db.transfers();
+      transferConflicts = await db.transferConflicts();
     } catch (exception) {
       error = 'No se pudieron leer los datos locales: $exception';
     } finally {
@@ -70,12 +74,16 @@ class FinanceProvider extends ChangeNotifier {
       if (syncError == null) {
         _syncRetryTimer?.cancel();
         _syncRetryTimer = null;
-      } else {
+      } else if (db.nextRetryAt != null) {
         _scheduleRetry();
+      } else {
+        _syncRetryTimer?.cancel();
+        _syncRetryTimer = null;
       }
       try {
         movements = await db.all();
         transfers = await db.transfers();
+        transferConflicts = await db.transferConflicts();
       } catch (exception) {
         error = 'No se pudieron leer los datos locales: $exception';
       }
@@ -135,6 +143,73 @@ class FinanceProvider extends ChangeNotifier {
     transfers = await db.transfers();
     _notify();
     unawaited(synchronize());
+  }
+
+  Future<void> resolveTransferConflict(
+    String localId, {
+    required bool keepLocal,
+  }) async {
+    await db.resolveTransferConflict(localId, keepLocal: keepLocal);
+    transfers = await db.transfers();
+    transferConflicts = await db.transferConflicts();
+    _notify();
+    await synchronize();
+  }
+
+  Future<List<GoalEntry>> goalEntries(String goalId) => db.goalEntries(goalId);
+
+  Future<GoalEntry> saveGoalEntry({
+    required String goalId,
+    required String operation,
+    required String kind,
+    required int amount,
+    required DateTime date,
+    String note = '',
+  }) async {
+    final entry = await db.saveGoalEntry(
+      goalId: goalId,
+      operation: operation,
+      kind: kind,
+      amount: amount,
+      date: date,
+      note: note,
+    );
+    unawaited(synchronize());
+    return entry;
+  }
+
+  Future<GoalEntry> editGoalEntry({
+    required GoalEntry entry,
+    required String operation,
+    required String kind,
+    required int amount,
+    required DateTime date,
+    required String note,
+  }) async {
+    final updated = await db.editGoalEntry(
+      entry: entry,
+      operation: operation,
+      kind: kind,
+      amount: amount,
+      date: date,
+      note: note,
+    );
+    _notify();
+    return updated;
+  }
+
+  Future<GoalEntry> reverseGoalEntry(
+    GoalEntry entry, {
+    required DateTime date,
+    required String note,
+  }) async {
+    final reversal = await db.reverseGoalEntry(
+      entry,
+      date: date,
+      note: note,
+    );
+    _notify();
+    return reversal;
   }
 
   List<Movement> period(DateTime month, int half) => movements

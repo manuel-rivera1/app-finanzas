@@ -56,6 +56,8 @@ function installSession() {
   };
 }
 
+const sessionQuery = value => ({ session: async () => value });
+
 test('records an owner-scoped contribution atomically with the goal balance', async () => {
   const restoreSession = installSession();
   const originalFindOne = GoalEntry.findOne;
@@ -177,6 +179,142 @@ test('records a withdrawal as an internal goal balance decrease, not an expense'
     GoalEntry.findOne = originalFindOne;
     GoalEntry.create = originalCreate;
     FinanceItem.findOneAndUpdate = originalUpdate;
+  }
+});
+
+test('audits a goal entry edit by appending a replacement and adjusting only the goal ledger', async () => {
+  const restoreSession = installSession();
+  const originalFindOne = GoalEntry.findOne;
+  const originalCreate = GoalEntry.create;
+  const originalEntryUpdate = GoalEntry.findOneAndUpdate;
+  const originalGoalUpdate = FinanceItem.findOneAndUpdate;
+  const original = {
+    _id: entryId,
+    userId,
+    goalId,
+    operation: 'contribution',
+    kind: 'manual',
+    amount: 50000,
+    date: '2026-11-28',
+    version: 1,
+  };
+  let savedEntry;
+  let goalDelta;
+  GoalEntry.findOne = filter => {
+    if (filter.clientId) return Promise.resolve(null);
+    return sessionQuery(original);
+  };
+  GoalEntry.create = async ([entry], options) => {
+    assert.ok(options.session);
+    savedEntry = { ...entry, _id: '507f1f77bcf86cd799439014' };
+    return [savedEntry];
+  };
+  GoalEntry.findOneAndUpdate = async (filter, update, options) => {
+    assert.equal(filter.version, 1);
+    assert.equal(update.$set.supersededBy, savedEntry._id);
+    assert.ok(options.session);
+    return original;
+  };
+  FinanceItem.findOneAndUpdate = async (_filter, update, options) => {
+    goalDelta = update.$inc['data.savedAmount'];
+    assert.ok(options.session);
+    return { data: { savedAmount: 70000 } };
+  };
+
+  try {
+    await withServer(async baseUrl => {
+      const response = await fetch(`${baseUrl}/${goalId}/entries/${entryId}`, {
+        method: 'PUT',
+        headers: headers(),
+        body: JSON.stringify(payload({
+          clientId: 'goal-entry-edit-1',
+          amount: 70000,
+          baseVersion: 1,
+        })),
+      });
+      const result = await response.json();
+
+      assert.equal(response.status, 200);
+      assert.equal(goalDelta, 20000);
+      assert.equal(savedEntry.supersedes, entryId);
+      assert.equal(result.savedAmount, 70000);
+    });
+  } finally {
+    restoreSession();
+    GoalEntry.findOne = originalFindOne;
+    GoalEntry.create = originalCreate;
+    GoalEntry.findOneAndUpdate = originalEntryUpdate;
+    FinanceItem.findOneAndUpdate = originalGoalUpdate;
+  }
+});
+
+test('reverses a contribution with an auditable compensating ledger entry', async () => {
+  const restoreSession = installSession();
+  const originalFindOne = GoalEntry.findOne;
+  const originalCreate = GoalEntry.create;
+  const originalEntryUpdate = GoalEntry.findOneAndUpdate;
+  const originalGoalUpdate = FinanceItem.findOneAndUpdate;
+  const original = {
+    _id: entryId,
+    userId,
+    goalId,
+    operation: 'contribution',
+    kind: 'manual',
+    amount: 50000,
+    date: '2026-11-28',
+    version: 1,
+  };
+  let savedEntry;
+  let goalDelta;
+  GoalEntry.findOne = filter => {
+    if (filter.clientId || filter.reversalOf) return Promise.resolve(null);
+    return sessionQuery(original);
+  };
+  GoalEntry.create = async ([entry], options) => {
+    assert.ok(options.session);
+    savedEntry = { ...entry, _id: '507f1f77bcf86cd799439014' };
+    return [savedEntry];
+  };
+  GoalEntry.findOneAndUpdate = async (_filter, update, options) => {
+    assert.equal(update.$set.reversedBy, savedEntry._id);
+    assert.ok(options.session);
+    return original;
+  };
+  FinanceItem.findOneAndUpdate = async (_filter, update, options) => {
+    goalDelta = update.$inc['data.savedAmount'];
+    assert.ok(options.session);
+    return { data: { savedAmount: 50000 } };
+  };
+
+  try {
+    await withServer(async baseUrl => {
+      const response = await fetch(
+        `${baseUrl}/${goalId}/entries/${entryId}/reverse`,
+        {
+          method: 'POST',
+          headers: headers(),
+          body: JSON.stringify({
+            clientId: 'goal-entry-reversal-1',
+            baseVersion: 1,
+            date: '2026-11-28',
+            note: 'Corrección autorizada',
+          }),
+        },
+      );
+      const result = await response.json();
+
+      assert.equal(response.status, 201);
+      assert.equal(goalDelta, -50000);
+      assert.equal(savedEntry.operation, 'withdrawal');
+      assert.equal(savedEntry.reversalOf, entryId);
+      assert.equal(result.savedAmount, 50000);
+    });
+  } finally {
+    restoreSession();
+    GoalEntry.findOne = originalFindOne;
+    GoalEntry.create = originalCreate;
+    GoalEntry.findOneAndUpdate = originalEntryUpdate;
+    FinanceItem.findOneAndUpdate = originalGoalUpdate;
   }
 });
 

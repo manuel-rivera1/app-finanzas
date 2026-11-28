@@ -29,10 +29,57 @@ const valid = body =>
     (typeof body.linkedMovementId === 'string' &&
       body.linkedMovementId.length <= 64));
 
+const deltaFor = entry =>
+  entry.operation === 'withdrawal' ? -entry.amount : entry.amount;
+
+async function applyGoalDelta({ goalId, ownerId, delta, session }) {
+  const filter = {
+    _id: goalId,
+    userId: ownerId,
+    type: 'goal',
+    deletedAt: null,
+    ...(delta < 0 ? { $expr: { $gte: ['$data.savedAmount', -delta] } } : {}),
+  };
+  const goal = await FinanceItem.findOneAndUpdate(
+    filter,
+    { $inc: { 'data.savedAmount': delta, version: 1 } },
+    { new: true, session },
+  );
+  if (goal) return goal;
+
+  const exists = await FinanceItem.exists({
+    _id: goalId,
+    userId: ownerId,
+    type: 'goal',
+    deletedAt: null,
+  }).session(session);
+  const error = new Error(
+    exists ? 'El saldo de la meta es insuficiente' : 'Meta no encontrada',
+  );
+  error.status = exists ? 409 : 404;
+  throw error;
+}
+
+function entryFields(body) {
+  return {
+    operation: body.operation,
+    kind: body.kind,
+    amount: body.amount,
+    date: body.date,
+    note: body.note?.trim() ?? '',
+    linkedMovementId: body.linkedMovementId ?? null,
+  };
+}
+
 router.param('goalId', (req, res, next, id) =>
   mongoose.isObjectIdOrHexString(id)
     ? next()
     : res.status(400).json({ error: 'ID de meta inválido' }),
+);
+router.param('entryId', (req, res, next, id) =>
+  mongoose.isObjectIdOrHexString(id)
+    ? next()
+    : res.status(400).json({ error: 'ID de registro inválido' }),
 );
 
 router.get('/:goalId/entries', async (req, res) => {
@@ -74,33 +121,12 @@ router.post('/:goalId/entries', async (req, res) => {
   let result;
   try {
     await session.withTransaction(async () => {
-      const filter = {
-        _id: req.params.goalId,
-        userId: ownerId,
-        type: 'goal',
-        deletedAt: null,
-        ...(delta < 0
-          ? { $expr: { $gte: ['$data.savedAmount', body.amount] } }
-          : {}),
-      };
-      const goal = await FinanceItem.findOneAndUpdate(
-        filter,
-        { $inc: { 'data.savedAmount': delta, version: 1 } },
-        { new: true, session },
-      );
-      if (!goal) {
-        const exists = await FinanceItem.exists({
-          _id: req.params.goalId,
-          userId: ownerId,
-          type: 'goal',
-          deletedAt: null,
-        }).session(session);
-        const error = new Error(
-          exists ? 'El saldo de la meta es insuficiente' : 'Meta no encontrada',
-        );
-        error.status = exists ? 409 : 404;
-        throw error;
-      }
+      const goal = await applyGoalDelta({
+        goalId: req.params.goalId,
+        ownerId,
+        delta,
+        session,
+      });
 
       const [entry] = await GoalEntry.create(
         [
@@ -108,12 +134,7 @@ router.post('/:goalId/entries', async (req, res) => {
             userId: ownerId,
             goalId: req.params.goalId,
             clientId: body.clientId,
-            operation: body.operation,
-            kind: body.kind,
-            amount: body.amount,
-            date: body.date,
-            note: body.note?.trim() ?? '',
-            linkedMovementId: body.linkedMovementId ?? null,
+            ...entryFields(body),
           },
         ],
         { session },
@@ -131,6 +152,247 @@ router.post('/:goalId/entries', async (req, res) => {
       }
       if (duplicate) {
         return res.status(409).json({ error: 'El identificador ya fue utilizado' });
+      }
+    }
+    if (error.status === 404 || error.status === 409) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    throw error;
+  } finally {
+    await session.endSession();
+  }
+  return res.status(201).json(result);
+});
+
+router.put('/:goalId/entries/:entryId', async (req, res) => {
+  const body = req.body;
+  if (
+    !valid(body) ||
+    !Number.isSafeInteger(body.baseVersion) ||
+    body.baseVersion < 1
+  ) {
+    return res.status(400).json({ error: 'Datos o versión inválidos' });
+  }
+  const ownerId = req.user.id;
+  const existingRequest = await GoalEntry.findOne({
+    userId: ownerId,
+    clientId: body.clientId,
+  });
+  if (existingRequest) {
+    if (
+      String(existingRequest.goalId) !== req.params.goalId ||
+      String(existingRequest.supersedes) !== req.params.entryId
+    ) {
+      return res.status(409).json({ error: 'El identificador ya fue utilizado' });
+    }
+    return res.json({ entry: existingRequest, savedAmount: undefined });
+  }
+
+  const session = await mongoose.startSession();
+  let result;
+  try {
+    await session.withTransaction(async () => {
+      const original = await GoalEntry.findOne({
+        _id: req.params.entryId,
+        userId: ownerId,
+        goalId: req.params.goalId,
+      }).session(session);
+      if (!original) {
+        const error = new Error('Aporte o retiro no encontrado');
+        error.status = 404;
+        throw error;
+      }
+      if (
+        original.version !== body.baseVersion ||
+        original.supersededAt ||
+        original.reversedAt ||
+        original.reversalOf
+      ) {
+        const error = new Error('El registro cambió o ya no se puede editar');
+        error.status = 409;
+        throw error;
+      }
+
+      const replacementFields = entryFields(body);
+      const adjustment = deltaFor(replacementFields) - deltaFor(original);
+      const goal = await applyGoalDelta({
+        goalId: req.params.goalId,
+        ownerId,
+        delta: adjustment,
+        session,
+      });
+      const [replacement] = await GoalEntry.create(
+        [
+          {
+            userId: ownerId,
+            goalId: req.params.goalId,
+            clientId: body.clientId,
+            ...replacementFields,
+            supersedes: original._id,
+          },
+        ],
+        { session },
+      );
+      const updatedOriginal = await GoalEntry.findOneAndUpdate(
+        {
+          _id: original._id,
+          userId: ownerId,
+          version: body.baseVersion,
+          supersededAt: null,
+          reversedAt: null,
+        },
+        {
+          $set: { supersededAt: new Date(), supersededBy: replacement._id },
+          $inc: { version: 1 },
+        },
+        { new: true, session },
+      );
+      if (!updatedOriginal) {
+        const error = new Error('El registro cambió durante la edición');
+        error.status = 409;
+        throw error;
+      }
+      result = { entry: replacement, savedAmount: goal.data.savedAmount };
+    });
+  } catch (error) {
+    if (error.code === 11000) {
+      const duplicate = await GoalEntry.findOne({
+        userId: ownerId,
+        clientId: body.clientId,
+      });
+      if (duplicate && String(duplicate.supersedes) === req.params.entryId) {
+        return res.json({ entry: duplicate, savedAmount: undefined });
+      }
+      if (duplicate) {
+        return res.status(409).json({ error: 'El identificador ya fue utilizado' });
+      }
+    }
+    if (error.status === 404 || error.status === 409) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    throw error;
+  } finally {
+    await session.endSession();
+  }
+  return res.json(result);
+});
+
+router.post('/:goalId/entries/:entryId/reverse', async (req, res) => {
+  const body = req.body;
+  if (
+    !body ||
+    typeof body.clientId !== 'string' ||
+    body.clientId.length < 1 ||
+    body.clientId.length > 64 ||
+    !Number.isSafeInteger(body.baseVersion) ||
+    body.baseVersion < 1 ||
+    !validDate(body.date) ||
+    (body.note !== undefined &&
+      (typeof body.note !== 'string' || body.note.length > 500))
+  ) {
+    return res.status(400).json({ error: 'Datos de reversión inválidos' });
+  }
+
+  const ownerId = req.user.id;
+  const byClientId = await GoalEntry.findOne({
+    userId: ownerId,
+    clientId: body.clientId,
+  });
+  if (byClientId) {
+    if (
+      String(byClientId.goalId) !== req.params.goalId ||
+      String(byClientId.reversalOf) !== req.params.entryId
+    ) {
+      return res.status(409).json({ error: 'El identificador ya fue utilizado' });
+    }
+    return res.json({ entry: byClientId, savedAmount: undefined });
+  }
+  const alreadyReversed = await GoalEntry.findOne({
+    userId: ownerId,
+    goalId: req.params.goalId,
+    reversalOf: req.params.entryId,
+  });
+  if (alreadyReversed) {
+    return res.json({ entry: alreadyReversed, savedAmount: undefined });
+  }
+
+  const session = await mongoose.startSession();
+  let result;
+  try {
+    await session.withTransaction(async () => {
+      const original = await GoalEntry.findOne({
+        _id: req.params.entryId,
+        userId: ownerId,
+        goalId: req.params.goalId,
+      }).session(session);
+      if (!original) {
+        const error = new Error('Aporte o retiro no encontrado');
+        error.status = 404;
+        throw error;
+      }
+      if (
+        original.version !== body.baseVersion ||
+        original.supersededAt ||
+        original.reversedAt ||
+        original.reversalOf
+      ) {
+        const error = new Error('El registro cambió o ya no se puede revertir');
+        error.status = 409;
+        throw error;
+      }
+
+      const goal = await applyGoalDelta({
+        goalId: req.params.goalId,
+        ownerId,
+        delta: -deltaFor(original),
+        session,
+      });
+      const [reversal] = await GoalEntry.create(
+        [
+          {
+            userId: ownerId,
+            goalId: req.params.goalId,
+            clientId: body.clientId,
+            operation:
+              original.operation === 'contribution'
+                ? 'withdrawal'
+                : 'contribution',
+            kind: original.kind,
+            amount: original.amount,
+            date: body.date,
+            note: body.note?.trim() ?? `Reversión de ${original._id}`,
+            reversalOf: original._id,
+          },
+        ],
+        { session },
+      );
+      const updatedOriginal = await GoalEntry.findOneAndUpdate(
+        {
+          _id: original._id,
+          userId: ownerId,
+          version: body.baseVersion,
+          reversedAt: null,
+          supersededAt: null,
+        },
+        { $set: { reversedAt: new Date(), reversedBy: reversal._id }, $inc: { version: 1 } },
+        { new: true, session },
+      );
+      if (!updatedOriginal) {
+        const error = new Error('El registro cambió durante la reversión');
+        error.status = 409;
+        throw error;
+      }
+      result = { entry: reversal, savedAmount: goal.data.savedAmount };
+    });
+  } catch (error) {
+    if (error.code === 11000) {
+      const duplicate = await GoalEntry.findOne({
+        userId: ownerId,
+        goalId: req.params.goalId,
+        reversalOf: req.params.entryId,
+      });
+      if (duplicate) {
+        return res.json({ entry: duplicate, savedAmount: undefined });
       }
     }
     if (error.status === 404 || error.status === 409) {

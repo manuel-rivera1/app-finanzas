@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 
 import '../data/api_config.dart';
 import '../models/transfer.dart';
+import '../models/transfer_conflict.dart';
 import '../providers/auth_provider.dart';
 import '../providers/finance_provider.dart';
 import '../services/payment_notification_service.dart';
@@ -11,6 +12,7 @@ import '../theme/app_theme.dart';
 import '../utils/money.dart';
 import '../utils/transfer_balance.dart';
 import 'goal_simulator_dialog.dart';
+import 'goal_detail_screen.dart';
 import 'transfer_screen.dart';
 
 class _FieldDefinition {
@@ -189,12 +191,6 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
     'goal': [
       const _FieldDefinition('name', 'Nombre'),
       const _FieldDefinition('targetAmount', 'Meta (COP)', numeric: true),
-      const _FieldDefinition(
-        'savedAmount',
-        'Ahorrado (COP)',
-        numeric: true,
-        defaultValue: '0',
-      ),
       const _FieldDefinition(
         'monthlyContribution',
         'Aporte mensual estimado (COP)',
@@ -711,7 +707,9 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
           ListTile(
             onTap: type == 'account' || type == 'card'
                 ? () => _showMovements(type, record, title)
-                : null,
+                : type == 'goal'
+                    ? () => _openGoalDetail(record)
+                    : null,
             leading: CircleAvatar(
               backgroundColor:
                   _institutionColor(institution).withValues(alpha: 0.18),
@@ -786,6 +784,24 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
         savedAmount: (data['savedAmount'] as num).toInt(),
         targetDate: targetDate,
         estimatedMonthlyNet: net ~/ 3,
+      ),
+    );
+  }
+
+  Future<void> _openGoalDetail(Map<String, Object?> goal) async {
+    await Navigator.push<void>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => GoalDetailScreen(
+          goal: goal,
+          onGoalChanged: (updated) {
+            final index = (_records['goal'] ?? [])
+                .indexWhere((record) => record['_id'] == updated['_id']);
+            if (index >= 0 && mounted) {
+              setState(() => _records['goal']![index] = updated);
+            }
+          },
+        ),
       ),
     );
   }
@@ -1043,9 +1059,11 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
   }
 
   Widget _transferTab() {
-    final transfers = context.watch<FinanceProvider>().transfers;
+    final provider = context.watch<FinanceProvider>();
+    final transfers = provider.transfers;
+    final conflicts = provider.transferConflicts;
     return RefreshIndicator(
-      onRefresh: _load,
+      onRefresh: _refreshTransfers,
       child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
         children: [
@@ -1089,6 +1107,21 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
             label: const Text('Nueva transferencia'),
           ),
           const SizedBox(height: 12),
+          if (conflicts.isNotEmpty) ...[
+            Card(
+              color: Theme.of(context).colorScheme.errorContainer,
+              child: const ListTile(
+                leading: Icon(Icons.sync_problem_rounded),
+                title: Text('Elige qué versión conservar'),
+                subtitle: Text(
+                  'Se guardaron cifradas las versiones local y del servidor. '
+                  'No se aplicará ninguna hasta que elijas.',
+                ),
+              ),
+            ),
+            for (final conflict in conflicts) _transferConflictTile(conflict),
+            const SizedBox(height: 8),
+          ],
           if (transfers.isEmpty)
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 40),
@@ -1103,10 +1136,127 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
     );
   }
 
+  Future<void> _refreshTransfers() async {
+    await context.read<FinanceProvider>().synchronize();
+    await _load();
+  }
+
+  Widget _transferConflictTile(TransferConflict conflict) {
+    final local = conflict.local;
+    final remote = conflict.remote;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '${_accountLabel(local.sourceAccountId)} → '
+              '${_accountLabel(local.destinationAccountId)}',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Este dispositivo: ${_accountLabel(local.sourceAccountId)} → '
+              '${_accountLabel(local.destinationAccountId)} · '
+              '${money(local.amount)} + ${money(local.fee)} de comisión · '
+              '${_formatTransferDate(local.date)}',
+            ),
+            Text(
+              'Servidor: ${_accountLabel(remote.sourceAccountId)} → '
+              '${_accountLabel(remote.destinationAccountId)} · '
+              '${money(remote.amount)} + ${money(remote.fee)} de comisión · '
+              '${_formatTransferDate(remote.date)}',
+            ),
+            if (local.description != remote.description) ...[
+              const SizedBox(height: 4),
+              Text(
+                  'Nota local: ${local.description.isEmpty ? '—' : local.description}'),
+              Text(
+                  'Nota servidor: ${remote.description.isEmpty ? '—' : remote.description}'),
+            ],
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton(
+                  onPressed: () => _resolveTransferConflict(
+                    conflict,
+                    keepLocal: false,
+                  ),
+                  child: const Text('Usar servidor'),
+                ),
+                FilledButton(
+                  onPressed: remote.isActive
+                      ? () => _resolveTransferConflict(
+                            conflict,
+                            keepLocal: true,
+                          )
+                      : null,
+                  child: const Text('Conservar este dispositivo'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _formatTransferDate(DateTime date) =>
+      '${date.day.toString().padLeft(2, '0')}/'
+      '${date.month.toString().padLeft(2, '0')}/${date.year}';
+
+  Future<void> _resolveTransferConflict(
+    TransferConflict conflict, {
+    required bool keepLocal,
+  }) async {
+    final selected = keepLocal ? conflict.local : conflict.remote;
+    final approved = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Confirmar versión'),
+        content: Text(
+          'Se conservará ${money(selected.amount)} con una comisión de '
+          '${money(selected.fee)}. '
+          '${keepLocal ? 'La versión se sincronizará con el servidor.' : 'La versión local se reemplazará.'}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Confirmar'),
+          ),
+        ],
+      ),
+    );
+    if (approved != true || !mounted) return;
+    try {
+      await context.read<FinanceProvider>().resolveTransferConflict(
+            conflict.localId,
+            keepLocal: keepLocal,
+          );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo resolver el conflicto: $error')),
+        );
+      }
+    }
+  }
+
   Widget _transferTile(Transfer transfer) {
     final source = _accountLabel(transfer.sourceAccountId);
     final destination = _accountLabel(transfer.destinationAccountId);
     final semantic = Theme.of(context).extension<AppSemanticColors>()!;
+    final hasConflict = context
+        .watch<FinanceProvider>()
+        .transferConflicts
+        .any((conflict) => conflict.localId == transfer.id);
     return Card(
       margin: const EdgeInsets.only(bottom: 8),
       child: ListTile(
@@ -1129,7 +1279,7 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
             transfer.reversedAt != null ||
             transfer.deletedAt != null,
         trailing: PopupMenuButton<String>(
-          enabled: transfer.deletedAt == null,
+          enabled: transfer.deletedAt == null && !hasConflict,
           onSelected: (action) {
             if (action == 'edit') _editTransfer(transfer);
             if (action == 'reverse') _reverseTransfer(transfer);
@@ -1434,6 +1584,10 @@ class _FinanceModulesScreenState extends State<FinanceModulesScreen> {
                               if (field.optional && text.isEmpty) continue;
                               data[field.key] = text;
                             }
+                          }
+                          if (type == 'goal') {
+                            data['savedAmount'] =
+                                (previous['savedAmount'] as num?)?.toInt() ?? 0;
                           }
                           await context.read<FinanceProvider>().db.saveRecord(
                                 type,

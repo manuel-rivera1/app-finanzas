@@ -11,9 +11,12 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 import '../models/movement.dart';
+import '../models/goal_entry.dart';
 import '../models/transfer.dart';
+import '../models/transfer_conflict.dart';
 import 'api_config.dart';
 import 'auth_service.dart';
+import '../utils/goal_ledger.dart';
 
 class FinanceDatabase {
   static const _encryptionKey = 'financontrol.localDataKey';
@@ -39,7 +42,7 @@ class FinanceDatabase {
     final directory = await getDatabasesPath();
     return openDatabase(
       p.join(directory, 'financontrol.db'),
-      version: 4,
+      version: 6,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE movements (
@@ -78,6 +81,15 @@ class FinanceDatabase {
           'CREATE UNIQUE INDEX transfers_remote_id ON transfers(account_id, remote_id) WHERE remote_id IS NOT NULL',
         );
         await db.execute('''
+          CREATE TABLE transfer_conflicts (
+            account_id TEXT NOT NULL,
+            local_id TEXT NOT NULL,
+            encrypted_payload TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (account_id, local_id)
+          )
+        ''');
+        await db.execute('''
           CREATE TABLE finance_records_cache (
             account_id TEXT NOT NULL,
             type TEXT NOT NULL,
@@ -86,6 +98,23 @@ class FinanceDatabase {
             PRIMARY KEY (account_id, type)
           )
         ''');
+        await db.execute('''
+          CREATE TABLE goal_entries (
+            account_id TEXT NOT NULL,
+            local_id TEXT NOT NULL,
+            goal_id TEXT NOT NULL,
+            remote_id TEXT,
+            encrypted_payload TEXT NOT NULL,
+            pending_action TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            retry_at INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (account_id, local_id)
+          )
+        ''');
+        await db.execute(
+          'CREATE UNIQUE INDEX goal_entries_remote_id ON goal_entries(account_id, remote_id) WHERE remote_id IS NOT NULL',
+        );
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -123,6 +152,36 @@ class FinanceDatabase {
               PRIMARY KEY (account_id, type)
             )
           ''');
+        }
+        if (oldVersion < 5) {
+          await db.execute('''
+            CREATE TABLE transfer_conflicts (
+              account_id TEXT NOT NULL,
+              local_id TEXT NOT NULL,
+              encrypted_payload TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              PRIMARY KEY (account_id, local_id)
+            )
+          ''');
+        }
+        if (oldVersion < 6) {
+          await db.execute('''
+            CREATE TABLE goal_entries (
+              account_id TEXT NOT NULL,
+              local_id TEXT NOT NULL,
+              goal_id TEXT NOT NULL,
+              remote_id TEXT,
+              encrypted_payload TEXT NOT NULL,
+              pending_action TEXT,
+              attempts INTEGER NOT NULL DEFAULT 0,
+              retry_at INTEGER NOT NULL DEFAULT 0,
+              updated_at TEXT NOT NULL,
+              PRIMARY KEY (account_id, local_id)
+            )
+          ''');
+          await db.execute(
+            'CREATE UNIQUE INDEX goal_entries_remote_id ON goal_entries(account_id, remote_id) WHERE remote_id IS NOT NULL',
+          );
         }
       },
     );
@@ -256,6 +315,86 @@ class FinanceDatabase {
     return result;
   }
 
+  Future<List<TransferConflict>> transferConflicts() async {
+    final accountId = await _requiredAccountId();
+    final rows = await (await _database).query(
+      'transfer_conflicts',
+      where: 'account_id = ?',
+      whereArgs: [accountId],
+      orderBy: 'created_at ASC',
+    );
+    final conflicts = <TransferConflict>[];
+    for (final row in rows) {
+      final payload = await _decrypt(row['encrypted_payload'] as String);
+      conflicts.add(TransferConflict(
+        localId: row['local_id'] as String,
+        local: Transfer.fromMap(
+            Map<String, Object?>.from(payload['local'] as Map)),
+        remote: Transfer.fromMap(
+            Map<String, Object?>.from(payload['remote'] as Map)),
+        createdAt: DateTime.parse(row['created_at'] as String),
+      ));
+    }
+    return conflicts;
+  }
+
+  Future<void> resolveTransferConflict(
+    String localId, {
+    required bool keepLocal,
+  }) async {
+    final accountId = await _requiredAccountId();
+    final database = await _database;
+    final conflictRows = await database.query(
+      'transfer_conflicts',
+      columns: ['encrypted_payload'],
+      where: 'account_id = ? AND local_id = ?',
+      whereArgs: [accountId, localId],
+      limit: 1,
+    );
+    if (conflictRows.isEmpty) throw StateError('Conflicto no encontrado.');
+    final payload =
+        await _decrypt(conflictRows.first['encrypted_payload'] as String);
+    final local = Transfer.fromMap(
+      Map<String, Object?>.from(payload['local'] as Map),
+    );
+    final remote = Transfer.fromMap(
+      Map<String, Object?>.from(payload['remote'] as Map),
+    );
+    if (keepLocal && !remote.isActive) {
+      throw StateError(
+        'La versión del servidor está revertida o eliminada; conserva esa versión para evitar reactivar un traslado.',
+      );
+    }
+    final selected = keepLocal ? local : remote;
+    await database.transaction((txn) async {
+      final updated = await txn.update(
+        'transfers',
+        {
+          'remote_id': remote.id,
+          'server_version': remote.version,
+          'encrypted_payload':
+              await _encrypt(selected.toMap()..['id'] = localId),
+          'deleted': selected.deletedAt == null ? 0 : 1,
+          'pending_action': keepLocal ? 'upsert' : null,
+          'attempts': 0,
+          'retry_at': 0,
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        },
+        where: 'account_id = ? AND local_id = ? AND pending_action = ?',
+        whereArgs: [accountId, localId, 'conflict'],
+      );
+      if (updated != 1) {
+        throw StateError(
+            'La transferencia ya no tiene un conflicto pendiente.');
+      }
+      await txn.delete(
+        'transfer_conflicts',
+        where: 'account_id = ? AND local_id = ?',
+        whereArgs: [accountId, localId],
+      );
+    });
+  }
+
   Future<void> saveTransfer(Transfer transfer) async {
     if (transfer.sourceAccountId.toLowerCase() ==
             transfer.destinationAccountId.toLowerCase() ||
@@ -269,6 +408,7 @@ class FinanceDatabase {
     final accountId = await _requiredAccountId();
     final database = await _database;
     final localId = transfer.id ?? _newId();
+    await _ensureNoTransferConflict(database, accountId, localId);
     final encrypted = await _encrypt(transfer.toMap()..['id'] = localId);
     final existing = await database.query(
       'transfers',
@@ -299,7 +439,9 @@ class FinanceDatabase {
 
   Future<void> removeTransfer(String id) async {
     final accountId = await _requiredAccountId();
-    await (await _database).update(
+    final database = await _database;
+    await _ensureNoTransferConflict(database, accountId, id);
+    await database.update(
       'transfers',
       {
         'deleted': 1,
@@ -316,6 +458,7 @@ class FinanceDatabase {
   Future<void> reverseTransfer(String id) async {
     final accountId = await _requiredAccountId();
     final database = await _database;
+    await _ensureNoTransferConflict(database, accountId, id);
     final rows = await database.query(
       'transfers',
       columns: ['encrypted_payload'],
@@ -330,6 +473,7 @@ class FinanceDatabase {
     if (!transfer.isActive) {
       throw StateError('La transferencia ya fue revertida o eliminada.');
     }
+
     final reversed = Transfer.fromMap({
       ...transfer.toMap(),
       'reversedAt': DateTime.now().toUtc().toIso8601String(),
@@ -346,6 +490,287 @@ class FinanceDatabase {
       where: 'account_id = ? AND local_id = ?',
       whereArgs: [accountId, id],
     );
+  }
+
+  Future<void> _ensureNoTransferConflict(
+    DatabaseExecutor database,
+    String accountId,
+    String localId,
+  ) async {
+    final conflicts = await database.query(
+      'transfer_conflicts',
+      columns: ['local_id'],
+      where: 'account_id = ? AND local_id = ?',
+      whereArgs: [accountId, localId],
+      limit: 1,
+    );
+    if (conflicts.isNotEmpty) {
+      throw StateError(
+        'Resuelve primero el conflicto de sincronización de esta transferencia.',
+      );
+    }
+  }
+
+  Future<List<GoalEntry>> goalEntries(String goalId) async {
+    final accountId = await _requiredAccountId();
+    try {
+      final connectivity = await Connectivity().checkConnectivity();
+      if (connectivity.every((result) => result == ConnectivityResult.none)) {
+        throw const SocketException('Sin conexión de red');
+      }
+      final response = await _request(
+        (token) => http
+            .get(_goalEntriesUri(goalId), headers: _headers(token))
+            .timeout(ApiConfig.requestTimeout),
+      );
+      final remoteEntries = _check(response) as List;
+      final database = await _database;
+      for (final item in remoteEntries) {
+        final remote = Map<String, Object?>.from(item as Map);
+        final localId =
+            remote['clientId'] as String? ?? remote['_id'] as String;
+        final localRows = await database.query(
+          'goal_entries',
+          columns: ['pending_action'],
+          where: 'account_id = ? AND local_id = ?',
+          whereArgs: [accountId, localId],
+          limit: 1,
+        );
+        if (localRows.isNotEmpty && localRows.first['pending_action'] != null) {
+          continue;
+        }
+        remote['id'] = localId;
+        remote['goalId'] = goalId;
+        await database.insert(
+          'goal_entries',
+          {
+            'account_id': accountId,
+            'local_id': localId,
+            'goal_id': goalId,
+            'remote_id': remote['_id'] as String,
+            'encrypted_payload': await _encrypt(remote),
+            'pending_action': null,
+            'attempts': 0,
+            'retry_at': 0,
+            'updated_at': DateTime.now().toUtc().toIso8601String(),
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    } catch (error) {
+      final recoverable = error is SocketException ||
+          error is TimeoutException ||
+          error is HttpException ||
+          error is HandshakeException ||
+          RegExp(r'API: 5\d\d').hasMatch(error.toString());
+      if (!recoverable || error is SessionExpiredException) rethrow;
+    }
+
+    final rows = await (await _database).query(
+      'goal_entries',
+      where: 'account_id = ? AND goal_id = ?',
+      whereArgs: [accountId, goalId],
+      orderBy: 'updated_at DESC',
+    );
+    final result = <GoalEntry>[];
+    for (final row in rows) {
+      final payload = await _decrypt(row['encrypted_payload'] as String);
+      payload['pending'] = row['pending_action'] != null;
+      payload['conflicted'] = row['pending_action'] == 'conflict';
+      result.add(GoalEntry.fromMap(payload));
+    }
+    return result..sort((left, right) => right.date.compareTo(left.date));
+  }
+
+  Future<GoalEntry> editGoalEntry({
+    required GoalEntry entry,
+    required String operation,
+    required String kind,
+    required int amount,
+    required DateTime date,
+    required String note,
+  }) async {
+    if (amount <= 0 ||
+        amount > 1000000000000 ||
+        note.length > 500 ||
+        !const {'contribution', 'withdrawal'}.contains(operation) ||
+        !const {'manual', 'recurring', 'extraordinary'}.contains(kind)) {
+      throw ArgumentError('Datos del aporte o retiro inválidos.');
+    }
+    final accountId = await _requiredAccountId();
+    final rows = await (await _database).query(
+      'goal_entries',
+      columns: ['remote_id', 'pending_action'],
+      where: 'account_id = ? AND local_id = ?',
+      whereArgs: [accountId, entry.id],
+      limit: 1,
+    );
+    if (rows.isEmpty ||
+        rows.first['remote_id'] == null ||
+        rows.first['pending_action'] != null) {
+      throw StateError(
+        'Sincroniza el aporte antes de editarlo; los cambios pendientes no se pueden reemplazar.',
+      );
+    }
+    final clientId = _newId();
+    final response = await _request(
+      (token) => http
+          .put(
+            _goalEntryUri(entry.goalId, rows.first['remote_id'] as String),
+            headers: _headers(token),
+            body: jsonEncode({
+              'clientId': clientId,
+              'baseVersion': entry.version,
+              'operation': operation,
+              'kind': kind,
+              'amount': amount,
+              'date': _dateOnly(date),
+              'note': note.trim(),
+              if (entry.linkedMovementId != null)
+                'linkedMovementId': entry.linkedMovementId,
+            }),
+          )
+          .timeout(ApiConfig.requestTimeout),
+    );
+    _check(response);
+    await records('goal');
+    final entries = await goalEntries(entry.goalId);
+    return entries.firstWhere((item) => item.clientId == clientId);
+  }
+
+  Future<GoalEntry> reverseGoalEntry(
+    GoalEntry entry, {
+    required DateTime date,
+    required String note,
+  }) async {
+    if (note.length > 500) {
+      throw ArgumentError('La nota no puede superar 500 caracteres.');
+    }
+    final accountId = await _requiredAccountId();
+    final rows = await (await _database).query(
+      'goal_entries',
+      columns: ['remote_id', 'pending_action'],
+      where: 'account_id = ? AND local_id = ?',
+      whereArgs: [accountId, entry.id],
+      limit: 1,
+    );
+    if (rows.isEmpty ||
+        rows.first['remote_id'] == null ||
+        rows.first['pending_action'] != null) {
+      throw StateError(
+        'Sincroniza el aporte antes de revertirlo; los cambios pendientes no se pueden reemplazar.',
+      );
+    }
+    final clientId = _newId();
+    final response = await _request(
+      (token) => http
+          .post(
+            _goalEntryUri(
+              entry.goalId,
+              rows.first['remote_id'] as String,
+              reverse: true,
+            ),
+            headers: _headers(token),
+            body: jsonEncode({
+              'clientId': clientId,
+              'baseVersion': entry.version,
+              'date': _dateOnly(date),
+              'note': note.trim(),
+            }),
+          )
+          .timeout(ApiConfig.requestTimeout),
+    );
+    _check(response);
+    await records('goal');
+    final entries = await goalEntries(entry.goalId);
+    return entries.firstWhere((item) => item.clientId == clientId);
+  }
+
+  Future<GoalEntry> saveGoalEntry({
+    required String goalId,
+    required String operation,
+    required String kind,
+    required int amount,
+    required DateTime date,
+    String note = '',
+  }) async {
+    if (!const {'contribution', 'withdrawal'}.contains(operation) ||
+        !const {'manual', 'recurring', 'extraordinary'}.contains(kind) ||
+        amount <= 0 ||
+        amount > 1000000000000 ||
+        note.length > 500) {
+      throw ArgumentError('Datos del aporte o retiro inválidos.');
+    }
+    final accountId = await _requiredAccountId();
+    final database = await _database;
+    final clientId = _newId();
+    final now = DateTime.now().toUtc().toIso8601String();
+    final payload = <String, Object?>{
+      'id': clientId,
+      'goalId': goalId,
+      'clientId': clientId,
+      'operation': operation,
+      'kind': kind,
+      'amount': amount,
+      'date': _dateOnly(date),
+      'note': note.trim(),
+      'version': 1,
+      'pending': true,
+      'conflicted': false,
+    };
+    await database.transaction((txn) async {
+      final cacheRows = await txn.query(
+        'finance_records_cache',
+        columns: ['encrypted_payload'],
+        where: 'account_id = ? AND type = ?',
+        whereArgs: [accountId, 'goal'],
+        limit: 1,
+      );
+      if (cacheRows.isEmpty) {
+        throw StateError(
+            'Sincroniza la meta antes de registrar un aporte offline.');
+      }
+      final cache =
+          await _decrypt(cacheRows.first['encrypted_payload'] as String);
+      final records = (cache['records'] as List)
+          .map((item) => Map<String, Object?>.from(item as Map))
+          .toList();
+      final index = records.indexWhere((record) => record['_id'] == goalId);
+      if (index < 0) throw StateError('Meta no encontrada en la copia local.');
+      final goal = records[index];
+      final data = Map<String, Object?>.from(goal['data'] as Map);
+      final savedAmount = (data['savedAmount'] as num?)?.toInt() ?? 0;
+      data['savedAmount'] = goalBalanceAfterEntry(
+        savedAmount: savedAmount,
+        operation: operation,
+        amount: amount,
+      );
+      records[index] = {...goal, 'data': data};
+      await txn.update(
+        'finance_records_cache',
+        {
+          'encrypted_payload': await _encrypt({'records': records}),
+          'updated_at': now,
+        },
+        where: 'account_id = ? AND type = ?',
+        whereArgs: [accountId, 'goal'],
+      );
+      await txn.insert(
+        'goal_entries',
+        {
+          'account_id': accountId,
+          'local_id': clientId,
+          'goal_id': goalId,
+          'remote_id': null,
+          'encrypted_payload': await _encrypt(payload),
+          'pending_action': 'upsert',
+          'attempts': 0,
+          'retry_at': 0,
+          'updated_at': now,
+        },
+      );
+    });
+    return GoalEntry.fromMap(payload);
   }
 
   Future<List<Map<String, Object?>>> records(String type) async {
@@ -469,16 +894,22 @@ class FinanceDatabase {
       for (var pass = 0; pass < 10; pass++) {
         await _pushPending();
         await _pushPendingTransfers();
+        await _pushPendingGoalEntries();
         final accountId = await _requiredAccountId();
         final pending = await (await _database).rawQuery(
           '''SELECT
             (SELECT COUNT(*) FROM movements
-              WHERE account_id = ? AND pending_action IS NOT NULL AND retry_at <= ?)
+              WHERE account_id = ? AND pending_action IN ('upsert', 'delete') AND retry_at <= ?)
             +
             (SELECT COUNT(*) FROM transfers
-              WHERE account_id = ? AND pending_action IS NOT NULL AND retry_at <= ?)
+              WHERE account_id = ? AND pending_action IN ('upsert', 'delete', 'reverse') AND retry_at <= ?)
+            +
+            (SELECT COUNT(*) FROM goal_entries
+              WHERE account_id = ? AND pending_action = 'upsert' AND retry_at <= ?)
             AS count''',
           [
+            accountId,
+            DateTime.now().millisecondsSinceEpoch,
             accountId,
             DateTime.now().millisecondsSinceEpoch,
             accountId,
@@ -489,6 +920,7 @@ class FinanceDatabase {
       }
       await _pullRemote();
       await _pullRemoteTransfers();
+      await _pullGoalRecords();
       final pending = await (await _database).rawQuery(
         '''SELECT
           (SELECT COUNT(*) FROM movements
@@ -496,15 +928,31 @@ class FinanceDatabase {
           +
           (SELECT COUNT(*) FROM transfers
             WHERE account_id = ? AND pending_action IS NOT NULL)
+          +
+          (SELECT COUNT(*) FROM goal_entries
+            WHERE account_id = ? AND pending_action IS NOT NULL)
           AS count,
+          (SELECT COUNT(*) FROM transfers
+            WHERE account_id = ? AND pending_action = 'conflict')
+          +
+          (SELECT COUNT(*) FROM goal_entries
+            WHERE account_id = ? AND pending_action = 'conflict')
+          AS conflict_count,
           (SELECT MIN(retry_at) FROM (
             SELECT retry_at FROM movements
-              WHERE account_id = ? AND pending_action IS NOT NULL
+              WHERE account_id = ? AND pending_action IN ('upsert', 'delete')
             UNION ALL
             SELECT retry_at FROM transfers
-              WHERE account_id = ? AND pending_action IS NOT NULL
+              WHERE account_id = ? AND pending_action IN ('upsert', 'delete', 'reverse')
+            UNION ALL
+            SELECT retry_at FROM goal_entries
+              WHERE account_id = ? AND pending_action = 'upsert'
           )) AS retry_at''',
         [
+          await _requiredAccountId(),
+          await _requiredAccountId(),
+          await _requiredAccountId(),
+          await _requiredAccountId(),
           await _requiredAccountId(),
           await _requiredAccountId(),
           await _requiredAccountId(),
@@ -514,10 +962,11 @@ class FinanceDatabase {
       if ((pending.first['count'] as int) > 0) {
         final retryAt = pending.first['retry_at'] as int?;
         nextRetryAt = retryAt == null
-            ? DateTime.now().add(const Duration(seconds: 5))
+            ? null
             : DateTime.fromMillisecondsSinceEpoch(retryAt);
-        syncError =
-            'Hay cambios pendientes. Se conservaron en este dispositivo y se reintentarán automáticamente.';
+        syncError = (pending.first['conflict_count'] as int) > 0
+            ? 'Hay cambios financieros en conflicto. Revisa las transferencias o metas para resolverlos.'
+            : 'Hay cambios pendientes. Se conservaron en este dispositivo y se reintentarán automáticamente.';
       } else {
         nextRetryAt = null;
       }
@@ -589,6 +1038,55 @@ class FinanceDatabase {
                 .timeout(ApiConfig.requestTimeout),
           );
         }
+
+        if (response.statusCode == 409 &&
+            action == 'upsert' &&
+            remoteId != null) {
+          final responseBody = Map<String, Object?>.from(
+            jsonDecode(response.body) as Map,
+          );
+          final current = responseBody['current'];
+          if (current is! Map) _check(response);
+          final remotePayload = Map<String, Object?>.from(current as Map);
+          final localPayload = Map<String, Object?>.from(payload)
+            ..['id'] = localId;
+          final now = DateTime.now().toUtc().toIso8601String();
+          var recordedConflict = false;
+          await database.transaction((txn) async {
+            final changed = await txn.update(
+              'transfers',
+              {
+                'pending_action': 'conflict',
+                'attempts': 0,
+                'retry_at': 0,
+                'updated_at': now,
+              },
+              where: 'account_id = ? AND local_id = ? AND updated_at = ?',
+              whereArgs: [accountId, localId, row['updated_at']],
+            );
+            if (changed != 1) return;
+            await txn.insert(
+              'transfer_conflicts',
+              {
+                'account_id': accountId,
+                'local_id': localId,
+                'encrypted_payload': await _encrypt({
+                  'local': localPayload,
+                  'remote': remotePayload,
+                }),
+                'created_at': now,
+              },
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+            recordedConflict = true;
+          });
+          if (recordedConflict) {
+            syncError =
+                'Una transferencia cambió en otro dispositivo. Ambas versiones se guardaron cifradas para que elijas cuál conservar.';
+          }
+          continue;
+        }
+
         final remote = _check(response) as Map;
         if (remote['_conflictResolved'] != null) {
           syncError =
@@ -705,7 +1203,8 @@ class FinanceDatabase {
     final database = await _database;
     final rows = await database.query(
       'transfers',
-      where: 'account_id = ? AND pending_action IS NOT NULL AND retry_at <= ?',
+      where:
+          "account_id = ? AND pending_action IN ('upsert', 'delete', 'reverse') AND retry_at <= ?",
       whereArgs: [accountId, DateTime.now().millisecondsSinceEpoch],
       orderBy: 'updated_at ASC',
     );
@@ -874,6 +1373,108 @@ class FinanceDatabase {
     }
   }
 
+  Future<void> _pushPendingGoalEntries() async {
+    final accountId = await _requiredAccountId();
+    final database = await _database;
+    final rows = await database.query(
+      'goal_entries',
+      where: "account_id = ? AND pending_action = 'upsert' AND retry_at <= ?",
+      whereArgs: [accountId, DateTime.now().millisecondsSinceEpoch],
+      orderBy: 'updated_at ASC',
+    );
+    for (final row in rows) {
+      try {
+        final localId = row['local_id'] as String;
+        final goalId = row['goal_id'] as String;
+        final payload = await _decrypt(row['encrypted_payload'] as String);
+        final request = Map<String, Object?>.from(payload)
+          ..remove('id')
+          ..remove('goalId')
+          ..remove('pending')
+          ..remove('conflicted')
+          ..remove('version')
+          ..remove('supersededAt')
+          ..remove('supersedes')
+          ..remove('reversedAt')
+          ..remove('reversalOf');
+        final response = await _request(
+          (token) => http
+              .post(
+                _goalEntriesUri(goalId),
+                headers: _headers(token),
+                body: jsonEncode(request),
+              )
+              .timeout(ApiConfig.requestTimeout),
+        );
+        if (response.statusCode >= 400 && response.statusCode < 500) {
+          final conflictPayload = Map<String, Object?>.from(payload)
+            ..['conflicted'] = true
+            ..['syncIssue'] = 'API: ${response.statusCode}';
+          await database.update(
+            'goal_entries',
+            {
+              'encrypted_payload': await _encrypt(conflictPayload),
+              'pending_action': 'conflict',
+              'attempts': 0,
+              'retry_at': 0,
+              'updated_at': DateTime.now().toUtc().toIso8601String(),
+            },
+            where: 'account_id = ? AND local_id = ? AND updated_at = ?',
+            whereArgs: [accountId, localId, row['updated_at']],
+          );
+          continue;
+        }
+        final result = Map<String, Object?>.from(_check(response) as Map);
+        final remote = Map<String, Object?>.from(result['entry'] as Map)
+          ..['id'] = localId
+          ..['goalId'] = goalId;
+        final remoteId = remote['_id'] as String;
+        await database.update(
+          'goal_entries',
+          {
+            'remote_id': remoteId,
+            'encrypted_payload': await _encrypt(remote),
+            'pending_action': null,
+            'attempts': 0,
+            'retry_at': 0,
+            'updated_at': DateTime.now().toUtc().toIso8601String(),
+          },
+          where: 'account_id = ? AND local_id = ? AND updated_at = ?',
+          whereArgs: [accountId, localId, row['updated_at']],
+        );
+      } catch (error) {
+        final attempts = (row['attempts'] as int) + 1;
+        final delaySeconds =
+            min(3600, 5 * pow(2, min(attempts - 1, 10)).toInt());
+        await database.update(
+          'goal_entries',
+          {
+            'attempts': attempts,
+            'retry_at': DateTime.now()
+                .add(Duration(seconds: delaySeconds))
+                .millisecondsSinceEpoch,
+          },
+          where: 'account_id = ? AND local_id = ?',
+          whereArgs: [accountId, row['local_id']],
+        );
+        nextRetryAt = DateTime.now().add(Duration(seconds: delaySeconds));
+        rethrow;
+      }
+    }
+  }
+
+  Future<void> _pullGoalRecords() async {
+    final response = await _request(
+      (token) => http
+          .get(_financeUri('goal'), headers: _headers(token))
+          .timeout(ApiConfig.requestTimeout),
+    );
+    final records = (_check(response) as List)
+        .map((item) => Map<String, Object?>.from(item as Map))
+        .toList();
+    await _cacheRecords('goal', records);
+  }
+
   Future<http.Response> _request(
     Future<http.Response> Function(String token) request,
   ) async {
@@ -917,6 +1518,14 @@ class FinanceDatabase {
     return sync ? uri.replace(queryParameters: {'sync': 'true'}) : uri;
   }
 
+  Uri _goalEntriesUri(String goalId) =>
+      ApiConfig.endpoint('/api/goals/$goalId/entries');
+
+  Uri _goalEntryUri(String goalId, String entryId, {bool reverse = false}) =>
+      ApiConfig.endpoint(
+        '/api/goals/$goalId/entries/$entryId${reverse ? '/reverse' : ''}',
+      );
+
   Uri _financeUri(String type, [String id = '']) =>
       ApiConfig.endpoint('/api/finance/$type${id.isEmpty ? '' : '/$id'}');
 
@@ -932,4 +1541,9 @@ class FinanceDatabase {
   String _newId() => List<int>.generate(16, (_) => Random.secure().nextInt(256))
       .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
       .join();
+
+  String _dateOnly(DateTime value) =>
+      '${value.year.toString().padLeft(4, '0')}-'
+      '${value.month.toString().padLeft(2, '0')}-'
+      '${value.day.toString().padLeft(2, '0')}';
 }

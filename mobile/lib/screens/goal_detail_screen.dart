@@ -1,0 +1,733 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:provider/provider.dart';
+
+import '../models/goal_entry.dart';
+import '../providers/finance_provider.dart';
+import '../utils/goal_projection.dart';
+import '../utils/money.dart';
+import 'goal_simulator_dialog.dart';
+
+class GoalDetailScreen extends StatefulWidget {
+  const GoalDetailScreen({
+    required this.goal,
+    required this.onGoalChanged,
+    super.key,
+  });
+
+  final Map<String, Object?> goal;
+  final ValueChanged<Map<String, Object?>> onGoalChanged;
+
+  @override
+  State<GoalDetailScreen> createState() => _GoalDetailScreenState();
+}
+
+class _GoalDetailScreenState extends State<GoalDetailScreen> {
+  late Map<String, Object?> _goal = widget.goal;
+  late Future<List<GoalEntry>> _entries;
+
+  String get _goalId => _goal['_id'] as String;
+  Map<String, Object?> get _data =>
+      Map<String, Object?>.from(_goal['data'] as Map);
+  int get _saved => (_data['savedAmount'] as num?)?.toInt() ?? 0;
+  int get _target => (_data['targetAmount'] as num?)?.toInt() ?? 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _entries = context.read<FinanceProvider>().goalEntries(_goalId);
+  }
+
+  Future<void> _refresh() async {
+    setState(() {
+      _entries = context.read<FinanceProvider>().goalEntries(_goalId);
+    });
+    await _entries;
+  }
+
+  Future<void> _recordEntry(String operation) async {
+    final amount = TextEditingController();
+    final note = TextEditingController();
+    var kind = 'manual';
+    var entryDate = DateTime.now();
+    final formKey = GlobalKey<FormState>();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: Text(operation == 'contribution'
+              ? 'Registrar aporte'
+              : 'Retirar de la meta'),
+          content: Form(
+            key: formKey,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextFormField(
+                  controller: amount,
+                  autofocus: true,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Valor en COP',
+                    prefixText: '\$ ',
+                  ),
+                  validator: (value) {
+                    final parsed = int.tryParse(value ?? '');
+                    if (parsed == null || parsed <= 0) {
+                      return 'Ingresa un valor entero positivo';
+                    }
+                    if (operation == 'withdrawal' && parsed > _saved) {
+                      return 'Supera el saldo disponible de la meta';
+                    }
+                    return null;
+                  },
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  initialValue: kind,
+                  decoration: const InputDecoration(labelText: 'Tipo'),
+                  items: const [
+                    DropdownMenuItem(value: 'manual', child: Text('Manual')),
+                    DropdownMenuItem(
+                      value: 'recurring',
+                      child: Text('Recurrente'),
+                    ),
+                    DropdownMenuItem(
+                      value: 'extraordinary',
+                      child: Text('Extraordinario'),
+                    ),
+                  ],
+                  onChanged: (value) {
+                    if (value != null) setDialogState(() => kind = value);
+                  },
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: note,
+                  maxLength: 500,
+                  decoration: const InputDecoration(
+                    labelText: 'Nota opcional',
+                  ),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.calendar_today_outlined),
+                  title: const Text('Fecha'),
+                  subtitle: Text(_formatDate(entryDate)),
+                  onTap: () async {
+                    final selected = await showDatePicker(
+                      context: context,
+                      initialDate: entryDate,
+                      firstDate: DateTime(2000),
+                      lastDate: DateTime(2100),
+                    );
+                    if (selected != null) {
+                      setDialogState(() => entryDate = selected);
+                    }
+                  },
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              onPressed: () {
+                if (formKey.currentState!.validate()) {
+                  Navigator.pop(context, true);
+                }
+              },
+              child: const Text('Guardar'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirmed != true || !mounted) {
+      amount.dispose();
+      note.dispose();
+      return;
+    }
+
+    try {
+      await context.read<FinanceProvider>().saveGoalEntry(
+            goalId: _goalId,
+            operation: operation,
+            kind: kind,
+            amount: int.parse(amount.text),
+            date: entryDate,
+            note: note.text,
+          );
+      final records = await context.read<FinanceProvider>().db.records('goal');
+      final updated = records.where((item) => item['_id'] == _goalId);
+      if (updated.isNotEmpty && mounted) {
+        setState(() => _goal = updated.first);
+        widget.onGoalChanged(updated.first);
+      }
+      if (mounted) {
+        setState(() {
+          _entries = context.read<FinanceProvider>().goalEntries(_goalId);
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+              content: Text('Cambio guardado y en cola de sincronización.')),
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo guardar el cambio: $error')),
+        );
+      }
+    } finally {
+      amount.dispose();
+      note.dispose();
+    }
+  }
+
+  Future<void> _showSimulator() async {
+    final data = _data;
+    final now = DateTime.now();
+    final cutoff = DateTime(now.year, now.month, 1);
+    final start = DateTime(now.year, now.month - 3, 1);
+    final recent = context.read<FinanceProvider>().movements.where((movement) {
+      final date = DateTime(movement.date.year, movement.date.month, 1);
+      return !date.isBefore(start) && date.isBefore(cutoff);
+    });
+    final monthlyNet = recent.fold<int>(
+          0,
+          (sum, movement) =>
+              sum + (movement.income ? movement.amount : -movement.amount),
+        ) ~/
+        3;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => GoalSimulatorDialog(
+        targetAmount: _target,
+        savedAmount: _saved,
+        targetDate: DateTime.tryParse(data['targetDate'] as String? ?? ''),
+        estimatedMonthlyNet: monthlyNet,
+      ),
+    );
+  }
+
+  Future<void> _editEntry(GoalEntry entry) async {
+    final amount = TextEditingController(text: entry.amount.toString());
+    final note = TextEditingController(text: entry.note);
+    final formKey = GlobalKey<FormState>();
+    var operation = entry.operation;
+    var kind = entry.kind;
+    var entryDate = entry.date;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Editar registro de la meta'),
+          content: Form(
+            key: formKey,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  DropdownButtonFormField<String>(
+                    initialValue: operation,
+                    decoration: const InputDecoration(labelText: 'Operación'),
+                    items: const [
+                      DropdownMenuItem(
+                        value: 'contribution',
+                        child: Text('Aporte'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'withdrawal',
+                        child: Text('Retiro'),
+                      ),
+                    ],
+                    onChanged: (value) {
+                      if (value != null) {
+                        setDialogState(() => operation = value);
+                      }
+                    },
+                  ),
+                  TextFormField(
+                    controller: amount,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Valor en COP',
+                      prefixText: '\$ ',
+                    ),
+                    validator: (value) {
+                      final parsed = int.tryParse(value ?? '');
+                      if (parsed == null ||
+                          parsed <= 0 ||
+                          parsed > 1000000000000) {
+                        return 'Ingresa un valor positivo válido';
+                      }
+                      if (operation == 'withdrawal' && parsed > _saved) {
+                        return 'Supera el saldo disponible de la meta';
+                      }
+                      return null;
+                    },
+                  ),
+                  DropdownButtonFormField<String>(
+                    initialValue: kind,
+                    decoration: const InputDecoration(labelText: 'Tipo'),
+                    items: const [
+                      DropdownMenuItem(value: 'manual', child: Text('Manual')),
+                      DropdownMenuItem(
+                        value: 'recurring',
+                        child: Text('Recurrente'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'extraordinary',
+                        child: Text('Extraordinario'),
+                      ),
+                    ],
+                    onChanged: (value) {
+                      if (value != null) setDialogState(() => kind = value);
+                    },
+                  ),
+                  TextFormField(
+                    controller: note,
+                    maxLength: 500,
+                    decoration: const InputDecoration(
+                      labelText: 'Nota opcional',
+                    ),
+                  ),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.calendar_today_outlined),
+                    title: const Text('Fecha'),
+                    subtitle: Text(_formatDate(entryDate)),
+                    onTap: () async {
+                      final selected = await showDatePicker(
+                        context: context,
+                        initialDate: entryDate,
+                        firstDate: DateTime(2000),
+                        lastDate: DateTime(2100),
+                      );
+                      if (selected != null) {
+                        setDialogState(() => entryDate = selected);
+                      }
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              onPressed: () {
+                if (formKey.currentState!.validate()) {
+                  Navigator.pop(context, true);
+                }
+              },
+              child: const Text('Guardar edición'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirmed != true || !mounted) {
+      amount.dispose();
+      note.dispose();
+      return;
+    }
+
+    try {
+      await context.read<FinanceProvider>().editGoalEntry(
+            entry: entry,
+            operation: operation,
+            kind: kind,
+            amount: int.parse(amount.text),
+            date: entryDate,
+            note: note.text,
+          );
+      await _reloadGoal();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Edición auditada y guardada.')),
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo editar el registro: $error')),
+        );
+      }
+    } finally {
+      amount.dispose();
+      note.dispose();
+    }
+  }
+
+  Future<void> _reverseEntry(GoalEntry entry) async {
+    final note = TextEditingController();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Revertir registro'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Se creará un asiento compensatorio por ${money(entry.amount)}. '
+              'El registro original se conservará en el historial.',
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: note,
+              maxLength: 500,
+              decoration: const InputDecoration(
+                labelText: 'Motivo (opcional)',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Revertir'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) {
+      note.dispose();
+      return;
+    }
+    try {
+      await context.read<FinanceProvider>().reverseGoalEntry(
+            entry,
+            date: DateTime.now(),
+            note: note.text,
+          );
+      await _reloadGoal();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Reversión contable registrada.')),
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo revertir el registro: $error')),
+        );
+      }
+    } finally {
+      note.dispose();
+    }
+  }
+
+  Future<void> _reloadGoal() async {
+    final finance = context.read<FinanceProvider>();
+    final records = await finance.db.records('goal');
+    final matches = records.where((item) => item['_id'] == _goalId);
+    if (matches.isNotEmpty && mounted) {
+      setState(() => _goal = matches.first);
+      widget.onGoalChanged(matches.first);
+    }
+    if (mounted) {
+      setState(() => _entries = finance.goalEntries(_goalId));
+      await _entries;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final data = _data;
+    final name = data['name'] as String? ?? 'Meta de ahorro';
+    final remaining = (_target - _saved).clamp(0, _target);
+    final progress =
+        _target <= 0 ? 0.0 : (_saved / _target).clamp(0, 1).toDouble();
+    final targetDate = DateTime.tryParse(data['targetDate'] as String? ?? '');
+    final projection = targetDate == null
+        ? null
+        : GoalProjection(
+            targetAmount: _target,
+            savedAmount: _saved,
+            today: DateTime.now(),
+            targetDate: targetDate,
+          );
+
+    return Scaffold(
+      appBar: AppBar(title: Text(name)),
+      body: RefreshIndicator(
+        onRefresh: _refresh,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 36),
+          children: [
+            _hero(name, data, progress, remaining),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: () => _recordEntry('contribution'),
+                    icon: const Icon(Icons.add_rounded),
+                    label: const Text('Aportar'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed:
+                        _saved > 0 ? () => _recordEntry('withdrawal') : null,
+                    icon: const Icon(Icons.south_east_rounded),
+                    label: const Text('Retirar'),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Card(
+              child: Column(
+                children: [
+                  ListTile(
+                    leading: const Icon(Icons.schedule_rounded),
+                    title: const Text('Proyección'),
+                    subtitle: Text(
+                      projection == null
+                          ? 'Define una fecha objetivo para analizar la viabilidad.'
+                          : projection.deadlinePassed
+                              ? 'La fecha objetivo ya pasó. Ajusta el plazo o el aporte.'
+                              : 'Faltan ${projection.daysRemaining} días · '
+                                  'Aporte mensual requerido: '
+                                  '${projection.monthlyContribution == null ? '—' : money(projection.monthlyContribution!)}',
+                    ),
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.calculate_outlined),
+                    title: const Text('Simulador de ahorro'),
+                    subtitle: const Text(
+                      'Prueba aportes alternativos sin crear movimientos.',
+                    ),
+                    trailing: const Icon(Icons.chevron_right_rounded),
+                    onTap: _showSimulator,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 20),
+            Text('Actividad', style: Theme.of(context).textTheme.titleLarge),
+            const SizedBox(height: 8),
+            FutureBuilder<List<GoalEntry>>(
+              future: _entries,
+              builder: (context, snapshot) {
+                if (snapshot.connectionState == ConnectionState.waiting) {
+                  return const Center(
+                    child: Padding(
+                      padding: EdgeInsets.all(24),
+                      child: CircularProgressIndicator(),
+                    ),
+                  );
+                }
+                if (snapshot.hasError) {
+                  return Card(
+                    child: ListTile(
+                      title: const Text('No se pudo cargar el historial'),
+                      subtitle: Text('${snapshot.error}'),
+                      trailing: IconButton(
+                        onPressed: _refresh,
+                        icon: const Icon(Icons.refresh),
+                      ),
+                    ),
+                  );
+                }
+                final entries = snapshot.data ?? const <GoalEntry>[];
+                if (entries.isEmpty) {
+                  return const Card(
+                    child: ListTile(
+                      leading: Icon(Icons.savings_outlined),
+                      title: Text('Aún no hay aportes ni retiros'),
+                      subtitle: Text('Los cambios se registrarán aquí.'),
+                    ),
+                  );
+                }
+                return Column(
+                  children: entries.map(_entryTile).toList(),
+                );
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _hero(
+    String name,
+    Map<String, Object?> data,
+    double progress,
+    int remaining,
+  ) {
+    final scheme = Theme.of(context).colorScheme;
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      child: Container(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [scheme.surfaceContainerHighest, scheme.surface],
+          ),
+        ),
+        padding: const EdgeInsets.all(22),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        (data['priority'] as String? ?? 'Objetivo personal')
+                            .toUpperCase(),
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                              letterSpacing: 1.2,
+                              fontWeight: FontWeight.w700,
+                            ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(name,
+                          style: Theme.of(context).textTheme.headlineSmall),
+                    ],
+                  ),
+                ),
+                TweenAnimationBuilder<double>(
+                  tween: Tween(begin: 0, end: progress),
+                  duration: const Duration(milliseconds: 650),
+                  curve: Curves.easeOutCubic,
+                  builder: (context, value, _) => SizedBox(
+                    width: 82,
+                    height: 82,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        CircularProgressIndicator(
+                          value: value,
+                          strokeWidth: 8,
+                          backgroundColor:
+                              scheme.outlineVariant.withValues(alpha: 0.4),
+                        ),
+                        Center(
+                          child: Text('${(value * 100).round()}%'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 24),
+            Text(
+              money(_saved),
+              style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+                    fontWeight: FontWeight.w800,
+                  ),
+            ),
+            const SizedBox(height: 4),
+            Text('de ${money(_target)} · faltan ${money(remaining)}'),
+            const SizedBox(height: 14),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(20),
+              child: LinearProgressIndicator(
+                value: progress,
+                minHeight: 8,
+                backgroundColor: scheme.outlineVariant.withValues(alpha: 0.45),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _entryTile(GoalEntry entry) {
+    final contribution = entry.operation == 'contribution';
+    final colors = Theme.of(context).colorScheme;
+    final label = entry.supersededAt != null
+        ? 'Reemplazado'
+        : entry.reversedAt != null
+            ? 'Revertido'
+            : entry.conflicted
+                ? 'Requiere revisión de sincronización'
+                : entry.pending
+                    ? 'Pendiente de sincronización'
+                    : entry.kind == 'extraordinary'
+                        ? 'Aporte extraordinario'
+                        : entry.kind == 'recurring'
+                            ? 'Aporte recurrente'
+                            : contribution
+                                ? 'Aporte manual'
+                                : 'Retiro';
+    final amountColor = contribution ? Colors.green : colors.error;
+    return Card(
+      margin: const EdgeInsets.only(bottom: 8),
+      child: ListTile(
+        leading: CircleAvatar(
+          backgroundColor: amountColor.withValues(alpha: 0.14),
+          child: Icon(
+            contribution ? Icons.south_west_rounded : Icons.north_east_rounded,
+            color: amountColor,
+          ),
+        ),
+        title: Text(
+          '${contribution ? '+' : '-'}${money(entry.amount)}',
+          style: TextStyle(color: amountColor, fontWeight: FontWeight.w700),
+        ),
+        subtitle: Text(
+          '$label · ${entry.date.day}/${entry.date.month}/${entry.date.year}'
+          '${entry.note.isEmpty ? '' : '\n${entry.note}'}',
+          maxLines: 3,
+          overflow: TextOverflow.ellipsis,
+        ),
+        isThreeLine: entry.note.isNotEmpty,
+        trailing: entry.pending
+            ? Icon(
+                entry.conflicted ? Icons.sync_problem : Icons.sync,
+                color: entry.conflicted ? colors.error : colors.outline,
+              )
+            : entry.affectsBalance && entry.reversalOf == null
+                ? PopupMenuButton<String>(
+                    tooltip: 'Acciones del registro',
+                    onSelected: (action) {
+                      if (action == 'edit') {
+                        _editEntry(entry);
+                      } else {
+                        _reverseEntry(entry);
+                      }
+                    },
+                    itemBuilder: (context) => const [
+                      PopupMenuItem(
+                        value: 'edit',
+                        child: Text('Editar con auditoría'),
+                      ),
+                      PopupMenuItem(
+                        value: 'reverse',
+                        child: Text('Revertir'),
+                      ),
+                    ],
+                  )
+                : null,
+      ),
+    );
+  }
+
+  String _formatDate(DateTime date) => '${date.day.toString().padLeft(2, '0')}/'
+      '${date.month.toString().padLeft(2, '0')}/${date.year}';
+}

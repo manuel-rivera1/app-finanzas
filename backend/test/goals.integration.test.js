@@ -1,0 +1,178 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import express from 'express';
+import mongoose from 'mongoose';
+import { MongoMemoryReplSet } from 'mongodb-memory-server';
+import FinanceItem from '../src/models/FinanceItem.js';
+import GoalEntry from '../src/models/GoalEntry.js';
+import { createAccessToken, requireAuth } from '../src/middleware/auth.js';
+import goalRoutes from '../src/routes/goals.js';
+
+process.env.JWT_ACCESS_SECRET = 'test-secret-with-at-least-thirty-two-characters';
+
+const ownerId = new mongoose.Types.ObjectId();
+const otherUserId = new mongoose.Types.ObjectId();
+
+test(
+  'Mongo replica-set transactions keep goal balances and audit entries consistent',
+  { timeout: 180000 },
+  async () => {
+    const replicaSet = await MongoMemoryReplSet.create({
+      replSet: { count: 1, storageEngine: 'wiredTiger' },
+    });
+    const app = express();
+    app.use(express.json(), requireAuth, goalRoutes);
+    const server = await new Promise(resolve => {
+      const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
+    });
+
+    try {
+      await mongoose.connect(replicaSet.getUri('financontrol_goal_test'));
+      await Promise.all([FinanceItem.init(), GoalEntry.init()]);
+      const goal = await FinanceItem.create({
+        userId: ownerId,
+        type: 'goal',
+        data: {
+          name: 'Meta de prueba aislada',
+          targetAmount: 200000,
+          savedAmount: 100000,
+          targetDate: '2027-12-31',
+        },
+      });
+      const baseUrl = `http://127.0.0.1:${server.address().port}`;
+      const ownerHeaders = {
+        Authorization: `Bearer ${createAccessToken(ownerId.toString())}`,
+        'Content-Type': 'application/json',
+      };
+      const otherHeaders = {
+        Authorization: `Bearer ${createAccessToken(otherUserId.toString())}`,
+        'Content-Type': 'application/json',
+      };
+      const postEntryFor = (goalId, body, headers = ownerHeaders) =>
+        fetch(`${baseUrl}/${goalId}/entries`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+        });
+      const postEntry = (body, headers = ownerHeaders) =>
+        postEntryFor(goal.id, body, headers);
+
+      const contribution = {
+        clientId: 'integration-contribution-1',
+        operation: 'contribution',
+        kind: 'manual',
+        amount: 20000,
+        date: '2026-11-28',
+        note: 'Prueba en replica set efímero',
+      };
+      const created = await postEntry(contribution);
+      assert.equal(created.status, 201);
+      assert.equal((await created.json()).savedAmount, 120000);
+
+      const duplicate = await postEntry(contribution);
+      assert.equal(duplicate.status, 200);
+      assert.equal((await FinanceItem.findById(goal.id)).data.savedAmount, 120000);
+      assert.equal(await GoalEntry.countDocuments({ goalId: goal.id }), 1);
+
+      const insufficient = await postEntry({
+        ...contribution,
+        clientId: 'integration-withdrawal-too-large',
+        operation: 'withdrawal',
+        amount: 200000,
+      });
+      assert.equal(insufficient.status, 409);
+      assert.equal((await FinanceItem.findById(goal.id)).data.savedAmount, 120000);
+      assert.equal(await GoalEntry.countDocuments({ goalId: goal.id }), 1);
+
+      const originalEntry = await GoalEntry.findOne({
+        goalId: goal.id,
+        clientId: contribution.clientId,
+      });
+      const editResponse = await fetch(
+        `${baseUrl}/${goal.id}/entries/${originalEntry.id}`,
+        {
+          method: 'PUT',
+          headers: ownerHeaders,
+          body: JSON.stringify({
+            ...contribution,
+            clientId: 'integration-contribution-edit-1',
+            amount: 30000,
+            baseVersion: 1,
+          }),
+        },
+      );
+      assert.equal(editResponse.status, 200);
+      assert.equal((await editResponse.json()).savedAmount, 130000);
+      const replacement = await GoalEntry.findOne({
+        goalId: goal.id,
+        clientId: 'integration-contribution-edit-1',
+      });
+      assert.equal(String(replacement.supersedes), originalEntry.id);
+      assert.ok((await GoalEntry.findById(originalEntry.id)).supersededAt);
+
+      const reversalResponse = await fetch(
+        `${baseUrl}/${goal.id}/entries/${replacement.id}/reverse`,
+        {
+          method: 'POST',
+          headers: ownerHeaders,
+          body: JSON.stringify({
+            clientId: 'integration-contribution-reversal-1',
+            baseVersion: 1,
+            date: '2026-11-28',
+          }),
+        },
+      );
+      assert.equal(reversalResponse.status, 201);
+      assert.equal((await reversalResponse.json()).savedAmount, 100000);
+      assert.equal((await FinanceItem.findById(goal.id)).data.savedAmount, 100000);
+      const reversal = await GoalEntry.findOne({
+        reversalOf: replacement.id,
+      });
+      assert.equal(reversal.operation, 'withdrawal');
+      assert.ok((await GoalEntry.findById(replacement.id)).reversedAt);
+
+      const isolatedRead = await fetch(
+        `${baseUrl}/${goal.id}/entries`,
+        { headers: otherHeaders },
+      );
+      assert.equal(isolatedRead.status, 404);
+      const isolatedWrite = await postEntry(
+        { ...contribution, clientId: 'other-owner-attempt' },
+        otherHeaders,
+      );
+      assert.equal(isolatedWrite.status, 404);
+      assert.equal((await FinanceItem.findById(goal.id)).data.savedAmount, 100000);
+
+      const concurrentGoal = await FinanceItem.create({
+        userId: ownerId,
+        type: 'goal',
+        data: {
+          name: 'Meta concurrente aislada',
+          targetAmount: 100000,
+          savedAmount: 100000,
+          targetDate: '2027-12-31',
+        },
+      });
+      const concurrentWithdrawals = await Promise.all([
+        postEntryFor(concurrentGoal.id, {
+          ...contribution,
+          clientId: 'concurrent-withdrawal-a',
+          operation: 'withdrawal',
+          amount: 60000,
+        }).then(response => response.status),
+        postEntryFor(concurrentGoal.id, {
+          ...contribution,
+          clientId: 'concurrent-withdrawal-b',
+          operation: 'withdrawal',
+          amount: 60000,
+        }).then(response => response.status),
+      ]);
+      assert.deepEqual(concurrentWithdrawals.sort(), [201, 409]);
+      assert.ok((await FinanceItem.findById(concurrentGoal.id)).data.savedAmount >= 0);
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+      await mongoose.disconnect();
+      await replicaSet.stop();
+    }
+  },
+);
