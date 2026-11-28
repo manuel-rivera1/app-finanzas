@@ -28,6 +28,10 @@ class FinanceDatabase {
   final AuthService _auth;
   final Future<void> Function() _onSessionExpired;
   final FlutterSecureStorage _secureStorage;
+  final String? _databasePath;
+  final Future<List<int>> Function()? _encryptionKeyProvider;
+  final Future<String?> Function()? _accountIdProvider;
+  final Future<bool> Function()? _onlineProvider;
   late final Future<Database> _database = _openDatabase();
   Future<void>? _syncInFlight;
   DateTime? nextRetryAt;
@@ -38,13 +42,22 @@ class FinanceDatabase {
     this._auth, {
     required Future<void> Function() onSessionExpired,
     FlutterSecureStorage? secureStorage,
+    String? databasePath,
+    Future<List<int>> Function()? encryptionKeyProvider,
+    Future<String?> Function()? accountIdProvider,
+    Future<bool> Function()? onlineProvider,
   })  : _onSessionExpired = onSessionExpired,
-        _secureStorage = secureStorage ?? const FlutterSecureStorage();
+        _secureStorage = secureStorage ?? const FlutterSecureStorage(),
+        _databasePath = databasePath,
+        _encryptionKeyProvider = encryptionKeyProvider,
+        _accountIdProvider = accountIdProvider,
+        _onlineProvider = onlineProvider;
 
   Future<Database> _openDatabase() async {
-    final directory = await getDatabasesPath();
+    final path =
+        _databasePath ?? p.join(await getDatabasesPath(), 'financontrol.db');
     return openDatabase(
-      p.join(directory, 'financontrol.db'),
+      path,
       version: 7,
       onCreate: (db, version) async {
         await db.execute('''
@@ -219,6 +232,10 @@ class FinanceDatabase {
   }
 
   Future<SecretKey> _key() async {
+    final encryptionKeyProvider = _encryptionKeyProvider;
+    if (encryptionKeyProvider != null) {
+      return SecretKey(await encryptionKeyProvider());
+    }
     var encoded = await _secureStorage.read(key: _encryptionKey);
     if (encoded == null) {
       final bytes = List<int>.generate(32, (_) => Random.secure().nextInt(256));
@@ -720,8 +737,7 @@ class FinanceDatabase {
   Future<List<GoalReservation>> goalReservations(String goalId) async {
     final accountId = await _requiredAccountId();
     try {
-      final connectivity = await Connectivity().checkConnectivity();
-      if (connectivity.every((result) => result == ConnectivityResult.none)) {
+      if (!await _isOnline()) {
         throw const SocketException('Sin conexión de red');
       }
       final response = await _request(
@@ -1970,8 +1986,19 @@ class FinanceDatabase {
       };
 
   Future<String> _requiredAccountId() async =>
-      await _auth.userId ??
+      await (_accountIdProvider?.call() ?? _auth.userId) ??
       (throw const AuthException('Inicia sesión para continuar.'));
+
+  Future<bool> _isOnline() async {
+    final onlineProvider = _onlineProvider;
+    if (onlineProvider != null) return onlineProvider();
+    final connectivity = await Connectivity().checkConnectivity();
+    return connectivity.any((result) => result != ConnectivityResult.none);
+  }
+
+  Future<void> close() async {
+    await (await _database).close();
+  }
 
   String _newId() => List<int>.generate(16, (_) => Random.secure().nextInt(256))
       .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
